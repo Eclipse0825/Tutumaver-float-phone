@@ -241,7 +241,7 @@ export async function simpleLLMCall(
         recordErrorDiagnostic({operation:options?.label || "API 请求",error:message});
         if (options?.signal?.aborted) return { content: null, error: "请求已取消" };
         if (/failed to fetch|network request failed|load failed|networkerror/i.test(message)) {
-            return { content: null, error: "网络连接失败（Failed to fetch）：请检查记忆总结 API 的地址、网络连接及网页版跨域限制；这不是模型能力不足的直接证据。" };
+            return { content: null, error: "网络连接失败（Failed to fetch）：请检查当前 API 地址、网络连接和服务状态；网页版还需检查跨域限制（CORS）。" };
         }
         return { content: null, error: `请求失败: ${message}` };
     } finally {
