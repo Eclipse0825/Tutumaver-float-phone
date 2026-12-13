@@ -358,6 +358,11 @@ export function ApiSettings() {
                                             />
                                         </div>
 
+                                        {config.baseUrl?.trim().toLowerCase().startsWith("http://") && (
+                                            <p className="menu-desc ml-1" role="status" style={{ color: "#c97730", lineHeight: 1.5 }}>
+                                                当前使用 HTTP 未加密连接：API Key 和聊天内容可能被网络中间方读取或篡改。建议优先使用服务商提供的 HTTPS 地址。
+                                            </p>
+                                        )}
                                         <div className="flex flex-col gap-1">
                                             <label className="menu-desc ml-1">API Key</label>
                                             <Input
