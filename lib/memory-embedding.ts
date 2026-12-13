@@ -5,6 +5,7 @@ import type { ApiConfig } from "./settings-types";
 import type { MemoryEntry, MemorySearchResult } from "./memory-types";
 import { determineBaseUrl, buildRequestHeaders } from "./api-helpers";
 import { fetchExternalApi } from "./android-native-api";
+import { fetchWebApi } from "./web-api-transport";
 import {beginDebugTokenRound,finishDebugTokenRound,failDebugTokenRound,setDebugPromptSnapshot} from "./debug-store";
 
 // ── Provider → Embedding Model Mapping ──
@@ -86,7 +87,7 @@ async function requestEmbedding(
         setDebugPromptSnapshot(snapshot);beginDebugTokenRound(snapshot);
     }
     try {
-        const res = await (options.nativeTransport ? fetchExternalApi : fetch)(url, {
+        const res = await (options.nativeTransport ? fetchExternalApi : fetchWebApi)(url, {
             method: "POST",
             headers,
             body: JSON.stringify({

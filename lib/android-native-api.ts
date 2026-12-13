@@ -1,7 +1,8 @@
 import { Capacitor, CapacitorHttp } from "@capacitor/core";
+import { fetchWebApi } from "./web-api-transport";
 
 /**
- * Opt-in native transport for HTTPS API calls in the Android APK.
+ * Opt-in native transport for HTTP(S) API calls in the Android APK.
  * Unlike the old /api/* website relay, this uses the user's configured API URL.
  * Other calls still use the ordinary fetch transport.
  */
@@ -46,7 +47,7 @@ async function raceAbort<T>(pending: Promise<T>, signal?: AbortSignal): Promise<
  * (string / base64File). Sending a JS FormData instance directly does not work.
  */
 export async function fetchExternalApi(url: string, init: RequestInit = {}): Promise<Response> {
-  if (!isAndroidNativeApi()) return fetch(url, init);
+  if (!isAndroidNativeApi()) return fetchWebApi(url, init);
   let endpoint: URL;
   try {
     endpoint = new URL(url.trim());

@@ -6,6 +6,7 @@ import { recordErrorDiagnostic } from "./error-diagnostics";
 import type { ApiConfig } from "./settings-types";
 import { pushApiLog } from "./api-log-store";
 import { fetchExternalApi } from "./android-native-api";
+import { fetchWebApi } from "./web-api-transport";
 import { beginDebugTokenRound, finishDebugTokenRound, failDebugTokenRound, setDebugPromptSnapshot } from "./debug-store";
 
 
@@ -175,7 +176,7 @@ export async function simpleLLMCall(
             const snapshot={id:tokenId,timestamp:new Date().toISOString(),requestKind:"completion" as const,provider:config.provider,providerKind:isNativeAnthropicApi(config)?"anthropic":isNativeGoogleApi(config)?"gemini":"openai",model:config.defaultModel,appId:options?.appId||options?.label||"simple_llm",operation:options?.operation||options?.label,messages:sentMessages.map(m=>({role:m.role,content:m.content}))};
             setDebugPromptSnapshot(snapshot);beginDebugTokenRound(snapshot);
         }
-        const transport = options?.nativeTransport ? fetchExternalApi : fetch;
+        const transport = options?.nativeTransport ? fetchExternalApi : fetchWebApi;
         const res = await transport(fetchUrl, { method: "POST", headers, body, signal: options?.signal });
 
         if (!res.ok) {

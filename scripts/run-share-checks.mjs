@@ -41,6 +41,7 @@ const checks=[
   "check-memory-media-revision.cjs",
   "check-memory-raw-retention.cjs",
   "check-memory-save.cjs",
+  "check-mcp-auth-headers.cjs",
   "check-music-card-data.cjs",
   "check-music-group-share.cjs",
   "check-music-island.cjs",
@@ -70,6 +71,7 @@ const checks=[
   "check-wallet-reset-fixed.cjs",
   "check-wallet-tools-ui.cjs",
   "check-weverse-navigation-audit.cjs",
+  "check-web-http-api.cjs",
   "check-worldline-event-time.cjs",
   "check-worldline-shared.cjs"
 ];

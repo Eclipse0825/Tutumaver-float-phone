@@ -124,7 +124,8 @@ run('paused-scene-prompt-budget',{sceneStatus:'paused',budget:1000,timeline:[{..
 run('resumed-scene-prompt-budget',{sceneStatus:'active',budget:1000,timeline:[{...recent[0],content:'NEWER_MEMORY '+ 'x'.repeat(3984)}]});
 class CaptureStop extends Error{}
 const wireCaptures=[];let wireLabel='';
-const http=extractFunctions('lib/llm-http.ts',['fetchLlmPayload'],'',{assertOfflineInputIntegrity:integrity.assertOfflineInputIntegrity,fetch:async(url,init)=>{wireCaptures.push({label:wireLabel,url,body:JSON.parse(init.body)});throw new CaptureStop('CAPTURED_BEFORE_NETWORK');}});
+const captureFetch=async(url,init)=>{wireCaptures.push({label:wireLabel,url,body:JSON.parse(init.body)});throw new CaptureStop('CAPTURED_BEFORE_NETWORK');};
+const http=extractFunctions('lib/llm-http.ts',['fetchLlmPayload'],'',{assertOfflineInputIntegrity:integrity.assertOfflineInputIntegrity,fetch:captureFetch,fetchWebApi:captureFetch});
 const send=extractFunctions('lib/chat-engine.ts',['sendLLMRequest','sendLLMStreamRequest'],'',{
  ...integrity,console:{log:()=>{}},loadChatSessions:()=>[],loadCharacters:()=>[],
  applyChatPluginLlmRequest:async(preset,messages)=>({preset,messages}),worldlineContextForApp:()=>'',
