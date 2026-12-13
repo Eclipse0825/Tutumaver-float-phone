@@ -5,6 +5,7 @@
 //    绕过 opencode.ai 未开放浏览器 CORS 的问题。
 
 import type { LlmRequestPayload } from "./llm-provider-adapter";
+import { assertOfflineInputIntegrity } from "./offline-input-integrity";
 
 export type FetchLlmPayloadOptions = {
     signal?: AbortSignal;
@@ -14,6 +15,7 @@ export function fetchLlmPayload(
     payload: LlmRequestPayload,
     options: FetchLlmPayloadOptions = {},
 ): Promise<Response> {
+    assertOfflineInputIntegrity(payload);
     const bodyText = JSON.stringify(payload.body);
     if (payload.serverProxy) {
         return fetch("/api/llm-proxy", {
