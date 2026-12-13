@@ -51,10 +51,10 @@ export async function fetchExternalApi(url: string, init: RequestInit = {}): Pro
   try {
     endpoint = new URL(url.trim());
   } catch {
-    throw new Error("API 地址格式无效：请填写完整的 HTTPS 接口地址，例如 https://example.com/v1");
+    throw new Error("API 地址格式无效：请填写完整的 HTTP 或 HTTPS 接口地址，例如 https://example.com/v1");
   }
-  if (endpoint.protocol !== "https:") {
-    throw new Error("当前 API 地址不是 HTTPS：安卓原生请求仅支持 https://；请向 API 服务商获取 HTTPS 接口地址，不要直接把 http:// 改成 https://，除非服务端确实支持");
+  if (endpoint.protocol !== "https:" && endpoint.protocol !== "http:") {
+    throw new Error("API 地址仅支持 http:// 或 https:// 协议");
   }
   if (endpoint.username || endpoint.password) {
     throw new Error("API 地址中包含账号或密码：请使用不含登录信息的接口地址，将 API Key 填写在独立密钥栏");
@@ -104,7 +104,7 @@ export async function fetchExternalApi(url: string, init: RequestInit = {}): Pro
   }), init.signal || undefined);
 
   if (response.status >= 300 && response.status < 400) {
-    throw new Error("API 发生重定向，请在设置里填写最终的 HTTPS API 地址");
+    throw new Error("API 发生重定向，请在设置里填写最终的 API 地址");
   }
 
   const responseHeaders = new Headers();
