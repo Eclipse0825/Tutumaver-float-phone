@@ -47,9 +47,20 @@ async function raceAbort<T>(pending: Promise<T>, signal?: AbortSignal): Promise<
  */
 export async function fetchExternalApi(url: string, init: RequestInit = {}): Promise<Response> {
   if (!isAndroidNativeApi()) return fetch(url, init);
-  const endpoint = new URL(url);
-  if (endpoint.protocol !== "https:" || endpoint.username || endpoint.password || endpoint.hash) {
-    throw new Error("安卓 API 请求需要不带账号、密码或锚点的 HTTPS 地址");
+  let endpoint: URL;
+  try {
+    endpoint = new URL(url.trim());
+  } catch {
+    throw new Error("API 地址格式无效：请填写完整的 HTTPS 接口地址，例如 https://example.com/v1");
+  }
+  if (endpoint.protocol !== "https:") {
+    throw new Error("当前 API 地址不是 HTTPS：安卓原生请求仅支持 https://；请向 API 服务商获取 HTTPS 接口地址，不要直接把 http:// 改成 https://，除非服务端确实支持");
+  }
+  if (endpoint.username || endpoint.password) {
+    throw new Error("API 地址中包含账号或密码：请使用不含登录信息的接口地址，将 API Key 填写在独立密钥栏");
+  }
+  if (endpoint.hash) {
+    throw new Error("API 地址包含 # 锚点：请填写真正的 API 接口地址，而不是服务商控制台网页链接");
   }
   if (init.signal?.aborted) throw abortError();
 
