@@ -6,6 +6,7 @@
 
 import type { LlmRequestPayload } from "./llm-provider-adapter";
 import { assertOfflineInputIntegrity } from "./offline-input-integrity";
+import { assertOnlineInputIntegrity } from "./online-input-integrity";
 import { fetchWebApi } from "./web-api-transport";
 
 export type FetchLlmPayloadOptions = {
@@ -17,6 +18,7 @@ export function fetchLlmPayload(
     options: FetchLlmPayloadOptions = {},
 ): Promise<Response> {
     assertOfflineInputIntegrity(payload);
+    assertOnlineInputIntegrity(payload);
     const bodyText = JSON.stringify(payload.body);
     if (payload.serverProxy) {
         return fetch("/api/llm-proxy", {

@@ -1,5 +1,6 @@
 import { recordErrorDiagnostic } from "./error-diagnostics";
 import { splitOfflineInput, offlineHistoryBudget, isCurrentOfflineInput, getOfflineInputRequirement, protectOfflineInputRequest } from "./offline-input-integrity";
+import { getOnlineInputRequirement, resolveOnlineInputIds, withOnlineInputActivation, type OnlineInputRequirement } from "./online-input-integrity";
 import {nativeOnlineVoice} from './native-online-voice';
 import {imagePromptLanguageInstruction} from './image-prompt-language';
 import { MUSIC_SHARE_FORMAT_INSTRUCTION } from "./music-share-format";
@@ -374,13 +375,16 @@ function stripVisionPromptImageData(msg: ChatMessage): ChatMessage {
     return { ...msg, mediaUrl: undefined };
 }
 
-export function applyVisionImagePromptLimit(history: ChatMessage[], limitValue: unknown): ChatMessage[] {
+export function applyVisionImagePromptLimit(history: ChatMessage[], limitValue: unknown, protectedOnlineInputIds?: ReadonlySet<string>): ChatMessage[] {
     const limit = normalizeVisionImagePromptLimit(limitValue);
-    let remaining = limit;
+    const currentImageCount = protectedOnlineInputIds?.size
+        ? history.filter(msg => protectedOnlineInputIds.has(msg.id) && isVisionPromptImageMessage(msg) && hasVisionPromptImageData(msg)).length
+        : 0;
+    let remaining = Math.max(0, limit - currentImageCount);
 
     for (let index = history.length - 1; index >= 0; index -= 1) {
         const msg = history[index];
-        if (!isVisionPromptImageMessage(msg) || !hasVisionPromptImageData(msg)) continue;
+        if (protectedOnlineInputIds?.has(msg.id) || !isVisionPromptImageMessage(msg) || !hasVisionPromptImageData(msg)) continue;
         if (remaining > 0) {
             remaining -= 1;
             continue;
@@ -402,6 +406,8 @@ export type DebugPromptRequestOptions = {
 };
 
 type ChatPromptBuildOptions = {
+    /** Only provided by an online Chat reply entry, never by auto-followup/tool continuation. */
+    currentOnlineInputIds?: readonly string[];
     /** Per-call output contract; appended only to this request, never persisted as conversation history. */
     callFormatInstruction?: string;
     followUpCount?: number;
@@ -887,6 +893,7 @@ export async function sendLLMStreamRequest(
     callbacks?: ChatCompletionStreamCallbacks,
 ): Promise<ChatCompletionStreamResult> {
     const requiredOfflineInput = getOfflineInputRequirement(messages);
+    const onlineInputRequirement = getOnlineInputRequirement(messages);
     const pluginPurpose = options?.appId ?? "chat";
 
     const phoneOwner = pluginPurpose === "chat" ? (options?.debugSessionId ? loadChatSessions().find(x=>x.id===options.debugSessionId&&!x.isGroup)?.contactId : loadCharacters().find(x=>x.name===meta?.characterName)?.id) : undefined;
@@ -906,7 +913,7 @@ export async function sendLLMStreamRequest(
         },
     } : undefined;
     const requestMessages = toLlmRequestMessages(worldlineMessages);
-    const request = protectOfflineInputRequest(buildProviderRequest(config, effectivePreset, requestMessages, { stream: true }), requiredOfflineInput);
+    const request = protectOfflineInputRequest(buildProviderRequest(config, effectivePreset, requestMessages, { stream: true, onlineInputRequirement }), requiredOfflineInput);
     const tokenSnapshot = publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "completion", actualRequest: true });
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
@@ -1013,6 +1020,7 @@ export async function sendLLMRequest(
     },
 ): Promise<string> {
     const requiredOfflineInput = getOfflineInputRequirement(messages);
+    const onlineInputRequirement = getOnlineInputRequirement(messages);
     const pluginPurpose = options?.appId ?? "chat";
 
     const phoneOwner = pluginPurpose === "chat" ? (options?.debugSessionId ? loadChatSessions().find(x=>x.id===options.debugSessionId&&!x.isGroup)?.contactId : loadCharacters().find(x=>x.name===meta?.characterName)?.id) : undefined;
@@ -1023,7 +1031,7 @@ export async function sendLLMRequest(
     const worldlineContext = ("skipWorldline" in (options||{}) && (options as {skipWorldline?:boolean})?.skipWorldline) ? "" : worldlineContextForApp(pluginPurpose, { beforeTimestamp: (options as {beforeTimestamp?: string})?.beforeTimestamp, publicEvents: true, focusText: afterPlugins.messages.map(m => typeof m.content === "string" ? m.content : "").join("\n").slice(-3000) });
     const worldlineMessages = worldlineContext ? [{ role: "system" as const, content: worldlineContext }, ...afterPlugins.messages] : afterPlugins.messages;
     const requestMessages = toLlmRequestMessages(worldlineMessages);
-    const request = protectOfflineInputRequest(buildProviderRequest(config, effectivePreset, requestMessages), requiredOfflineInput);
+    const request = protectOfflineInputRequest(buildProviderRequest(config, effectivePreset, requestMessages, { onlineInputRequirement }), requiredOfflineInput);
     const tokenSnapshot = publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "completion", actualRequest: true });
     const requestBodyJson = JSON.stringify(request.body);
     const requestBodySize = requestBodyJson.length;
@@ -1251,6 +1259,7 @@ export async function sendLLMToolStreamRequest(
         followUpCount?: number;
         debugSessionId?: string;
         signal?: AbortSignal;
+        onlineInputRequirement?: OnlineInputRequirement;
         /** 单次最大输出 token：按调用覆盖预设值（工坊输出护栏用） */
         maxTokens?: number;
     },
@@ -1267,7 +1276,7 @@ export async function sendLLMToolStreamRequest(
     const effectivePreset = afterPlugins.preset;
     const worldlineContext = ("skipWorldline" in (options||{}) && (options as {skipWorldline?:boolean})?.skipWorldline) ? "" : worldlineContextForApp(pluginPurpose, { beforeTimestamp: (options as {beforeTimestamp?: string})?.beforeTimestamp, publicEvents: true, focusText: afterPlugins.messages.map(m => typeof m.content === "string" ? m.content : "").join("\n").slice(-3000) });
     const worldlineMessages = worldlineContext ? [{ role: "system" as const, content: worldlineContext }, ...afterPlugins.messages] : afterPlugins.messages;
-    const request = buildProviderRequest(config, effectivePreset, worldlineMessages, { tools, stream: true, maxTokens: options?.maxTokens });
+    const request = buildProviderRequest(config, effectivePreset, worldlineMessages, { tools, stream: true, maxTokens: options?.maxTokens, onlineInputRequirement: options?.onlineInputRequirement });
     const tokenSnapshot = publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "native-tools-stream", tools, actualRequest: true });
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
@@ -1424,6 +1433,7 @@ export async function sendLLMToolRequest(
         followUpCount?: number;
         debugSessionId?: string;
         signal?: AbortSignal;
+        onlineInputRequirement?: OnlineInputRequirement;
     },
 ): Promise<LLMToolRequestResult> {
     const pluginPurpose = options?.appId ?? "chat";
@@ -1435,7 +1445,7 @@ export async function sendLLMToolRequest(
     const effectivePreset = afterPlugins.preset;
     const worldlineContext = ("skipWorldline" in (options||{}) && (options as {skipWorldline?:boolean})?.skipWorldline) ? "" : worldlineContextForApp(pluginPurpose, { beforeTimestamp: (options as {beforeTimestamp?: string})?.beforeTimestamp, publicEvents: true, focusText: afterPlugins.messages.map(m => typeof m.content === "string" ? m.content : "").join("\n").slice(-3000) });
     const worldlineMessages = worldlineContext ? [{ role: "system" as const, content: worldlineContext }, ...afterPlugins.messages] : afterPlugins.messages;
-    const request = buildProviderRequest(config, effectivePreset, worldlineMessages, { tools });
+    const request = buildProviderRequest(config, effectivePreset, worldlineMessages, { tools, onlineInputRequirement: options?.onlineInputRequirement });
     const tokenSnapshot = publishDebugPromptSnapshot({ request, config, preset: effectivePreset, meta, options, requestKind: "native-tools", tools, actualRequest: true });
     const llmAbort = new AbortController();
     const llmTimeout = setTimeout(() => llmAbort.abort(), 500_000);
@@ -2046,9 +2056,14 @@ export async function buildChatPromptMessages(
     const toolsEnabled = enabledTools.length > 0
         && (options?.forceEnableTools === true || presetIncludesToolsMacro(preset, resolvedAppId, effectiveAppTags));
     const usesNativeActions = Boolean(toolsEnabled && nativeToolProtocolForConfig(config));
+    const protectedOnlineInputIds = resolvedAppId === "chat" && !isOfflineMode && !promptProfile
+        && !options?.callFormatInstruction && !effectiveAppTags?.some(tag => ["followup", "voice", "video", "timed_wake", "idle_wake", "user_timed_wake"].includes(tag))
+        ? resolveOnlineInputIds(history, options?.currentOnlineInputIds, session.id)
+        : undefined;
     const { history: budgetedHistory, currentInput } = splitOfflineInput(historyForPrompt);
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
         history: budgetedHistory,
+        protectedOnlineInputIds,
         tokenBudgetOverride: currentInput.length ? offlineHistoryBudget(memConfig.shortTermTokenBudget, currentInput) : undefined,
         includeDirectChatEntries: isOfflineMode,
         includeNativeToolHistory: usesNativeActions,
@@ -2059,11 +2074,17 @@ export async function buildChatPromptMessages(
     const preparedHistory = applyVisionImagePromptLimit(
         [...truncatedHistory, ...currentInput].map(msg => ({ ...msg })),
         resolveVisionImagePromptLimit(session),
+        protectedOnlineInputIds,
     );
 
     for (const msg of preparedHistory) {
+        const needsOriginalImage = protectedOnlineInputIds?.has(msg.id) && config.enableImageRecognition && !!msg.mediaUrl
+            && (msg.mediaType === "image" || (msg.mediaType === "media_file" && msg.mediaData?.fileType === "image"));
         if (config.enableImageRecognition) {
             await prepareVisionPromptImageMessage(msg);
+        }
+        if (needsOriginalImage && !msg.mediaUrl) {
+            throw new ChatEngineError("本轮图片未能完整读取，未发送请求，请重新添加图片或检查识图设置");
         }
         if (isCurrentOfflineInput(msg) && msg.mediaType === "image" && (!config.enableImageRecognition || !msg.mediaUrl)) {
             throw new ChatEngineError("本轮互动图片未能完整读取，未发送请求，请重新添加图片或检查识图设置");
@@ -2110,6 +2131,7 @@ export async function buildChatPromptMessages(
         character,
         history: promptHistory,
         currentInput: preparedCurrentInput,
+        protectedOnlineInputIds,
         preset,
         worldBooks,
         regexes,
@@ -2127,7 +2149,7 @@ export async function buildChatPromptMessages(
         coreMemories,
         longTermMemories,
         memoryRecallEntries: memResults || [],
-        worldBookActivationContext: options?.worldBookActivationContext || wbActivationContext,
+        worldBookActivationContext: options?.worldBookActivationContext || withOnlineInputActivation(wbActivationContext, history, protectedOnlineInputIds),
         activateAllWorldBooks: options?.activateAllWorldBooks,
         recentBlocks,
         unifiedRecentItems,
@@ -2282,7 +2304,7 @@ export async function buildChatPromptMessages(
         });
     }
     if(!session.isGroup && (options?.appId??"chat")==="chat"&&!options?.callFormatInstruction){const instruction=followUpIntentInstruction();if(instruction)llmMessages.push({role:"system",content:instruction});}
-    if((!options?.appId||options.appId==="chat")&&!options?.callFormatInstruction&&!options?.appTags?.some(tag=>["followup","idle_wake","timed_wake","user_timed_wake","busy_resume","voice","video"].includes(tag)))appendEmptyGenerateGuardMessage(llmMessages, config, historyForPrompt);
+    if(!protectedOnlineInputIds?.size&&(!options?.appId||options.appId==="chat")&&!options?.callFormatInstruction&&!options?.appTags?.some(tag=>["followup","idle_wake","timed_wake","user_timed_wake","busy_resume","voice","video"].includes(tag)))appendEmptyGenerateGuardMessage(llmMessages, config, historyForPrompt);
 
     if(!session.isGroup&&(options?.appId??'chat')==='chat'){
         if(!options?.callFormatInstruction){const check=inspectionIntentInstruction(character.id);if(check)llmMessages.push({role:'system',content:check});}
@@ -2470,6 +2492,7 @@ async function generateNativeChatCompletion(
     };
     let nativeBundle = buildNativeChatTools(enabledTools, expandedSourceIds, nativeToolBuildOptions);
     const requestMessages: LlmRequestMessage[] = toLlmRequestMessages(llmMessages);
+    const onlineInputRequirement = getOnlineInputRequirement(llmMessages);
     const parts: ChatCompletionPart[] = [];
     const meta = { characterName: character.name, userName: userIdentity?.name };
     const actionContext = { characterId: session.contactId, sessionId: session.id, sourceEngine: "chat" as const, signal: options?.signal };
@@ -2495,6 +2518,7 @@ async function generateNativeChatCompletion(
                         appTags: requestAppTags,
                         followUpCount: options?.followUpCount,
                         debugSessionId: session.id,
+                        onlineInputRequirement,
                         signal: options?.signal,
                     },
                     {
@@ -2518,6 +2542,7 @@ async function generateNativeChatCompletion(
                         appTags: requestAppTags,
                         followUpCount: options?.followUpCount,
                         debugSessionId: session.id,
+                        onlineInputRequirement,
                         signal: options?.signal,
                     },
                 );
@@ -2630,7 +2655,7 @@ async function generateNativeChatCompletion(
                             style: "native",
                             resultMarker,
                             imageMarker,
-                            request: buildProviderRequest(config, preset, snapshotMessages),
+                            request: buildProviderRequest(config, preset, snapshotMessages, { onlineInputRequirement }),
                             session,
                             character,
                             userName: userIdentity?.name,
@@ -2869,6 +2894,7 @@ async function generateChatCompletionCore(
     bailoutRef: ReplyBailoutRef,
 ): Promise<ChatCompletionResult> {
     const { llmMessages, character, config, preset, regexes, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, history, options);
+    const onlineInputRequirement = getOnlineInputRequirement(llmMessages);
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
 
     // 追问有自己的排期时兜底（followup:key），这里只为普通回复生成挂单。
@@ -2901,7 +2927,7 @@ async function generateChatCompletionCore(
                 characterName: character.name,
                 userName: userIdentity?.name,
                 regexes,
-                request: buildProviderRequest(config, preset, toLlmRequestMessages(bailoutMessages)),
+                request: buildProviderRequest(config, preset, toLlmRequestMessages(bailoutMessages), { onlineInputRequirement }),
                 replyAfter: replyAfterMessage
                     ? { localMessageId: replyAfterMessage.id, createdAt: replyAfterMessage.createdAt }
                     : undefined,
@@ -3105,7 +3131,7 @@ async function generateChatCompletionCore(
                             style: "text",
                             resultMarker,
                             imageMarker,
-                            request: buildProviderRequest(config, preset, toLlmRequestMessages(snapshotMessages)),
+                            request: buildProviderRequest(config, preset, toLlmRequestMessages(snapshotMessages), { onlineInputRequirement }),
                             session,
                             character,
                             userName: userIdentity?.name,
@@ -3343,6 +3369,7 @@ export async function previewPromptRequestSnapshot(
 
     const { llmMessages, character, config, preset, userIdentity, toolsEnabled } = await buildChatPromptMessages(session, effectiveHistory, options);
     const requestMessages = toLlmRequestMessages(llmMessages);
+    const onlineInputRequirement = getOnlineInputRequirement(llmMessages);
     const enabledTools = toolsEnabled ? getEnabledTools(options?.appId ?? "chat") : [];
     const meta = { characterName: character.name, userName: userIdentity?.name };
 
@@ -3356,7 +3383,7 @@ export async function previewPromptRequestSnapshot(
             characterName: character.name,
             userName: userIdentity?.name ?? "用户",
         });
-        const request = buildProviderRequest(config, preset, requestMessages, { tools: nativeBundle.definitions });
+        const request = buildProviderRequest(config, preset, requestMessages, { tools: nativeBundle.definitions, onlineInputRequirement });
         return publishDebugPromptSnapshot({
             request,
             config,
@@ -3372,7 +3399,7 @@ export async function previewPromptRequestSnapshot(
         });
     }
 
-    const request = buildProviderRequest(config, preset, requestMessages);
+    const request = buildProviderRequest(config, preset, requestMessages, { onlineInputRequirement });
     return publishDebugPromptSnapshot({
         request,
         config,

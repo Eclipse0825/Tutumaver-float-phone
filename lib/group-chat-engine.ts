@@ -1,3 +1,4 @@
+import { getOnlineInputRequirement, resolveOnlineInputIds, withOnlineInputActivation } from "./online-input-integrity";
 import { loadWalletState, getWalletVisibleCurrencies, getWalletCurrencyBalance, formatCurrencyAmount } from "./wallet-storage";
 import { splitOfflineInput, offlineHistoryBudget, isCurrentOfflineInput } from "./offline-input-integrity";
 import { MUSIC_SHARE_FORMAT_INSTRUCTION } from "./music-share-format";
@@ -282,6 +283,8 @@ export function buildEditableGroupRoundText(
  * Shared prompt builder for group chat — used by both generate and preview.
  */
 export type GroupChatPromptBuildOptions = {
+    /** Only provided by normal online Chat replies, not call, offline, tool, or director requests. */
+    currentOnlineInputIds?: readonly string[];
     appTags?: string[];
     callFormatInstruction?: string;
     excludeOfflineSessionId?: string;
@@ -404,6 +407,11 @@ async function buildGroupChatPromptMessages(
     const usesNativeActions = Boolean(nativeToolProtocolForConfig(config) && enabledTools.length > 0);
     const callKnowledge = buildCallKnowledge(history, members.map(m => ({ id:m.character.id, name:m.character.name })), userName);
     const publicHistory = history.filter(message => !message.mediaData?.callAudienceIds);
+    const protectedOnlineInputIds = !isOfflineMode && !session.isSpectator && !promptProfile && !options?.callFormatInstruction
+        && !options?.directorInstruction && !options?.rawBindingAppId && activeAppTags.includes("group_chat")
+        && !activeAppTags.some(tag => ["followup", "voice", "video"].includes(tag))
+        ? resolveOnlineInputIds(publicHistory, options?.currentOnlineInputIds, session.id)
+        : undefined;
     const annotatedHistory = annotateGroupHistory(publicHistory, participantIds, userName);
     const { history: budgetedHistory, currentInput } = splitOfflineInput(annotatedHistory);
     const {
@@ -411,6 +419,7 @@ async function buildGroupChatPromptMessages(
         wbActivationContext,
         unifiedRecentItems,
     } = prepareGroupShortTermContext(participantIds, budgetedHistory, {
+        protectedOnlineInputIds,
         tokenBudgetOverride: currentInput.length ? offlineHistoryBudget(memConfig.shortTermTokenBudget, currentInput) : undefined,
         userName,
         excludeGroupSessionId: isOfflineMode ? undefined : session.id,
@@ -422,10 +431,16 @@ async function buildGroupChatPromptMessages(
     const preparedHistory = applyVisionImagePromptLimit(
         [...truncatedAnnotatedHistory, ...currentInput].map(msg => ({ ...msg })),
         resolveVisionImagePromptLimit(session),
+        protectedOnlineInputIds,
     );
     for (const msg of preparedHistory) {
+        const needsOriginalImage = protectedOnlineInputIds?.has(msg.id) && config.enableImageRecognition && !!msg.mediaUrl
+            && (msg.mediaType === "image" || (msg.mediaType === "media_file" && msg.mediaData?.fileType === "image"));
         if (config.enableImageRecognition) {
             await prepareVisionPromptImageMessage(msg);
+        }
+        if (needsOriginalImage && !msg.mediaUrl) {
+            throw new ChatEngineError("本轮图片未能完整读取，未发送请求，请重新添加图片或检查识图设置");
         }
         if (isCurrentOfflineInput(msg) && msg.mediaType === "image" && (!config.enableImageRecognition || !msg.mediaUrl)) {
             throw new ChatEngineError("本轮互动图片未能完整读取，未发送请求，请重新添加图片或检查识图设置");
@@ -486,6 +501,7 @@ async function buildGroupChatPromptMessages(
         members,
         history: promptHistory,
         currentInput: preparedCurrentInput,
+        protectedOnlineInputIds,
         preset,
         regexes,
         appTags: activeAppTags,
@@ -493,7 +509,7 @@ async function buildGroupChatPromptMessages(
         userName,
         groupName: session.groupName,
         memberNames: memberNames.join("、"),
-        worldBookActivationContext: [wbActivationContext, ...history.filter(message => message.mediaData?.callAudienceIds).slice(-10).map(message => message.content)].filter(Boolean).join("\n"),
+        worldBookActivationContext: [withOnlineInputActivation(wbActivationContext, publicHistory, protectedOnlineInputIds), ...history.filter(message => message.mediaData?.callAudienceIds).slice(-10).map(message => message.content)].filter(Boolean).join("\n"),
         unifiedRecentItems,
         customStickerNames: allStickerNames,
         customStickerExample: firstExample,
@@ -585,7 +601,7 @@ async function buildGroupChatPromptMessages(
     if (callKnowledge) llmMessages.push({ role: "system", content: callKnowledge });
     if (options?.activeCall) llmMessages.push({ role: "system", content: groupCallInstruction(options.activeCall, members.map(m => ({ id:m.character.id, name:m.character.name }))) });
     if(!isOfflineMode&&!options?.callFormatInstruction&&!promptProfile&&activeAppTags.includes("group_chat")&&!activeAppTags.some(t=>t==="voice"||t==="video")){const face=faceToFaceInstruction(loadChatSessions().find(s=>s.id===session.id)??session);if(face)llmMessages.push({role:"system",content:face});}
-    appendEmptyGenerateGuardMessage(llmMessages, config, publicHistory);
+    if (!protectedOnlineInputIds?.size) appendEmptyGenerateGuardMessage(llmMessages, config, publicHistory);
 
     return { llmMessages, config, preset, regexes, nameToId, memberNames, enabledTools, userName, appTags: activeAppTags };
 }
@@ -664,6 +680,7 @@ async function runNativeGroupToolLoop(params: {
     };
     let nativeBundle = buildNativeChatTools(enabledTools, expandedSourceIds, nativeToolBuildOptions);
     const requestMessages: LlmRequestMessage[] = toLlmRequestMessages(llmMessages);
+    const onlineInputRequirement = getOnlineInputRequirement(llmMessages);
     const meta = { characterName: `群聊:${session.groupName || "群聊"}`, userName: params.userName };
     const expandableSourceKeys = new Set(enabledTools.filter(tool => !isNativeSingleTool(tool)).map(nativeToolSourceKey));
     let finalRawOutput = "";
@@ -677,6 +694,7 @@ async function runNativeGroupToolLoop(params: {
                     appId: "group_chat",
                     appTags,
                     debugSessionId: session.id,
+                    onlineInputRequirement,
                     signal,
                 }, {
                     onDelta: (text) => callbacks?.onStreamDelta?.(text),
@@ -689,6 +707,7 @@ async function runNativeGroupToolLoop(params: {
                     appId: "group_chat",
                     appTags,
                     debugSessionId: session.id,
+                    onlineInputRequirement,
                     signal,
                 });
             }
@@ -887,6 +906,7 @@ export async function generateGroupChatCompletion(
         promptProfile: options?.promptProfile,
         apiConfigId: options?.apiConfigId,
         directorInstruction: options?.directorInstruction,
+        currentOnlineInputIds: options?.currentOnlineInputIds,
         activeCall: options?.activeCall,
     });
     const faceForParse = session.faceToFaceEnabled && !session.isSpectator && !options?.promptProfile && !options?.callFormatInstruction && appTags.includes("group_chat") && !appTags.some(tag => ["offline","voice","video"].includes(tag)) ? {actions:!!session.faceToFaceActions} : undefined;
@@ -1363,6 +1383,7 @@ export async function previewGroupPromptRequestSnapshot(
 ): Promise<DebugPromptSnapshot> {
     const { llmMessages, config, preset, memberNames, enabledTools, userName, appTags } = await buildGroupChatPromptMessages(session, history, { ...options });
     const requestMessages = toLlmRequestMessages(llmMessages);
+    const onlineInputRequirement = getOnlineInputRequirement(llmMessages);
     const meta = { characterName: `群聊:${session.groupName || "群聊"}`, userName };
 
     if (nativeToolProtocolForConfig(config) && enabledTools.length > 0) {
@@ -1376,7 +1397,7 @@ export async function previewGroupPromptRequestSnapshot(
             characterName: `群聊:${session.groupName || "群聊"}`,
             userName,
         });
-        const request = buildProviderRequest(config, preset, requestMessages, { tools: nativeBundle.definitions });
+        const request = buildProviderRequest(config, preset, requestMessages, { tools: nativeBundle.definitions, onlineInputRequirement });
         return publishDebugPromptSnapshot({
             request,
             config,
@@ -1392,7 +1413,7 @@ export async function previewGroupPromptRequestSnapshot(
         });
     }
 
-    const request = buildProviderRequest(config, preset, requestMessages);
+    const request = buildProviderRequest(config, preset, requestMessages, { onlineInputRequirement });
     return publishDebugPromptSnapshot({
         request,
         config,
