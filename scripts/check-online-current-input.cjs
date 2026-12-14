@@ -56,7 +56,7 @@ const mocks = {
     isReadingDiscussMessage: () => false,
     isSystemInstructionMessage: () => false,
 };
-const real = new Set(["llm-prompt-assembler","macro-engine","character-time","prompt-sanitizer","state-value-parser","token-counter","llm-provider-adapter","api-helpers","generation-parameters","memory-classification","memory-raw-retention","short-term-assembler","offline-input-integrity","online-input-integrity","llm-http"]);
+const real = new Set(['private-access-context',"llm-prompt-assembler","macro-engine","character-time","prompt-sanitizer","state-value-parser","token-counter","llm-provider-adapter","api-helpers","generation-parameters","memory-classification","memory-raw-retention","short-term-assembler","offline-input-integrity","online-input-integrity","llm-http"]);
 const cache = new Map();
 let wire = [];
 class Captured extends Error {}
@@ -143,7 +143,7 @@ let plugin = messages => messages;
 const wireSend = extract(engineName, ["sendLLMRequest", "sendLLMStreamRequest", "sendLLMToolRequest", "sendLLMToolStreamRequest"], {
     ...offline, ...integrity, loadChatSessions: () => [], loadCharacters: () => [],
     applyChatPluginLlmRequest: async (preset, messages) => ({ preset, messages: plugin(messages) }),
-    worldlineContextForApp: () => "", toLlmRequestMessages: provider.toLlmRequestMessages, buildProviderRequest: provider.buildProviderRequest,
+    ...load("private-access-context"), worldlineContextForApp: () => "", toLlmRequestMessages: provider.toLlmRequestMessages, buildProviderRequest: provider.buildProviderRequest,
     publishDebugPromptSnapshot: () => ({ id: "mock-debug" }), createStreamingTimestampStripper: () => ({}), createSseJsonParser: () => ({}), AbortController, setTimeout, clearTimeout, DOMException,
     attachExternalAbort: () => () => {}, fetchLlmPayload: http.fetchLlmPayload, failDebugTokenRound: () => {},
     recordErrorDiagnostic: () => {}, ChatEngineError: Captured, console: { log() {} },

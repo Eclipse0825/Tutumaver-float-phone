@@ -1,4 +1,5 @@
 import type { LLMContentPart, LLMMessage } from "./llm-prompt-assembler";
+import { makePrivateAccessLogRedactor } from "./private-access-context";
 import type { ApiConfig, PresetConfig } from "./settings-types";
 import type { OfflineInputRequirement } from "./offline-input-integrity";
 import { assertOnlineInputIntegrity, assertOnlineInputMessages, type OnlineInputRequirement } from "./online-input-integrity";
@@ -408,17 +409,18 @@ function debugPartsFromGeminiSystemInstruction(value: unknown): string {
 
 export function debugMessagesFromRequest(request: LlmRequestPayload): LlmDebugMessage[] {
     const body = request.body;
+    const hideAccessInLog = makePrivateAccessLogRedactor(request.messagesForLog);
     if (request.providerKind === "anthropic") {
         const messages: LlmDebugMessage[] = [];
         if (typeof body.system === "string" && body.system.trim()) {
-            messages.push({ role: "system", content: body.system });
+            messages.push({ role: "system", content: hideAccessInLog(body.system) });
         }
         const bodyMessages = Array.isArray(body.messages) ? body.messages : [];
         for (const message of bodyMessages) {
             const item = asRecord(message);
             messages.push({
                 role: String(item.role ?? ""),
-                content: debugTextFromUnknownContent(item.content),
+                content: hideAccessInLog(debugTextFromUnknownContent(item.content)),
             });
         }
         return messages;
@@ -426,14 +428,14 @@ export function debugMessagesFromRequest(request: LlmRequestPayload): LlmDebugMe
     if (request.providerKind === "gemini") {
         const messages: LlmDebugMessage[] = [];
         const systemText = debugPartsFromGeminiSystemInstruction(body.systemInstruction);
-        if (systemText.trim()) messages.push({ role: "system", content: systemText });
+        if (systemText.trim()) messages.push({ role: "system", content: hideAccessInLog(systemText) });
         const contents = Array.isArray(body.contents) ? body.contents : [];
         for (const message of contents) {
             const item = asRecord(message);
             const role = item.role === "model" ? "assistant" : String(item.role ?? "user");
             messages.push({
                 role,
-                content: debugTextFromUnknownContent(item.parts),
+                content: hideAccessInLog(debugTextFromUnknownContent(item.parts)),
             });
         }
         return messages;
@@ -443,7 +445,7 @@ export function debugMessagesFromRequest(request: LlmRequestPayload): LlmDebugMe
         const item = asRecord(message);
         return {
             role: String(item.role ?? ""),
-            content: debugOpenAIMessageContent(item),
+            content: hideAccessInLog(debugOpenAIMessageContent(item)),
             marker: request.messagesForLog[index]?.marker,
         };
     });

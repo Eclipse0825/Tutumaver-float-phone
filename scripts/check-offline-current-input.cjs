@@ -16,7 +16,7 @@ const mocks={
  resolvePromptTimeAware:x=>x===true,formatPromptTimestamp:x=>x,getPromptTimestampOptionsForTimeContext:()=>({}),
  isReadingDiscussMessage:()=>false,isSystemInstructionMessage:()=>false,
 };
-const real=new Set(['llm-prompt-assembler','macro-engine','character-time','prompt-sanitizer','state-value-parser','token-counter','llm-provider-adapter','api-helpers','generation-parameters','memory-classification','memory-raw-retention','offline-prompt-builder','short-term-assembler','offline-input-integrity','online-input-integrity']);
+const real=new Set(['private-access-context','llm-prompt-assembler','macro-engine','character-time','prompt-sanitizer','state-value-parser','token-counter','llm-provider-adapter','api-helpers','generation-parameters','memory-classification','memory-raw-retention','offline-prompt-builder','short-term-assembler','offline-input-integrity','online-input-integrity']);
 const cache={};
 function replaceFunction(source,name,body){const ast=ts.createSourceFile('x.ts',source,ts.ScriptTarget.Latest,true);const node=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name);assert(node?.body,name);return source.slice(0,node.body.pos)+' '+body+source.slice(node.body.end);}
 function load(name){name=path.basename(name).replace(/\.ts$/,'');if(cache[name])return cache[name];
@@ -128,7 +128,7 @@ const wireCaptures=[];let wireLabel='';
 const captureFetch=async(url,init)=>{wireCaptures.push({label:wireLabel,url,body:JSON.parse(init.body)});throw new CaptureStop('CAPTURED_BEFORE_NETWORK');};
 const http=extractFunctions('lib/llm-http.ts',['fetchLlmPayload'],'',{assertOfflineInputIntegrity:integrity.assertOfflineInputIntegrity,assertOnlineInputIntegrity:onlineIntegrity.assertOnlineInputIntegrity,fetch:captureFetch,fetchWebApi:captureFetch});
 const send=extractFunctions('lib/chat-engine.ts',['sendLLMRequest','sendLLMStreamRequest'],'',{
- ...integrity,...onlineIntegrity,console:{log:()=>{}},loadChatSessions:()=>[],loadCharacters:()=>[],
+ ...integrity,...onlineIntegrity,...load('private-access-context'),console:{log:()=>{}},loadChatSessions:()=>[],loadCharacters:()=>[],
  applyChatPluginLlmRequest:async(preset,messages)=>({preset,messages}),worldlineContextForApp:()=>'',
  toLlmRequestMessages:provider.toLlmRequestMessages,buildProviderRequest:provider.buildProviderRequest,
  publishDebugPromptSnapshot:()=>({id:'test-snapshot'}),AbortController,setTimeout,clearTimeout,DOMException,
@@ -137,7 +137,7 @@ const send=extractFunctions('lib/chat-engine.ts',['sendLLMRequest','sendLLMStrea
 });
 let activeBuild,activeStream=false,activeScene;
 const speech=extractFunctions('lib/offline-dialogue.ts',['offlineSpeechInstruction']);
-const genContext={buildChatPromptMessages:async()=>activeBuild,buildGroupChatPromptMessages:async()=>activeBuild,
+const genContext={PRIVATE_ACCESS_MARKER:load('private-access-context').PRIVATE_ACCESS_MARKER,buildChatPromptMessages:async()=>activeBuild,buildGroupChatPromptMessages:async()=>activeBuild,
  loadChatOfflineSceneState:()=>activeScene,loadCharacters:()=>[actor],offlineSpeechInstruction:speech.offlineSpeechInstruction,
  isSessionStreamingEnabled:()=>activeStream,sendLLMRequest:send.sendLLMRequest,sendLLMStreamRequest:send.sendLLMStreamRequest};
 const singleGenerate=extractFunctions('lib/chat-engine.ts',['generateOfflineChatCompletion'],'',genContext);
