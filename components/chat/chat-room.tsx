@@ -32,6 +32,8 @@ import { chatContactDisplayName, chatPokeDisplayName } from "@/lib/communication
 import { chooseBusyResumeAt, clearBusyHoldPending, getActiveCalendarBusy, loadBusyHoldPending, saveBusyHoldPending } from "@/lib/chat-busy-hold";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { imageBatchScopeOf, isStoredImageBatchMessage, planImageBatchEdit, storedImageBatchKeys, type ImageBatchEdit, type ImageBatchScope } from "@/lib/chat-image-batch-edit";
+import { saveImageBatchText } from "@/lib/chat-storage";
 import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatUserAvatar } from "@/lib/chat-storage";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
 import type { StateValue } from "@/lib/chat-storage";
@@ -1546,6 +1548,11 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     const [editingResponseBatchId, setEditingResponseBatchId] = useState<string | null>(null);
     const [editingResponseRoundId, setEditingResponseRoundId] = useState<string | null>(null);
     const [editingResponseContent, setEditingResponseContent] = useState("");
+    const [imageBatchEditor, setImageBatchEditor] = useState<{plan: ImageBatchEdit; drafts: Record<string,string>} | null>(null);
+    const imageBatchSaving = useRef(false);
+    const [imageBatchBusy,setImageBatchBusy] = useState(false);
+    const [imageBatchError,setImageBatchError] = useState("");
+
     const [expandedVoiceCallIds, setExpandedVoiceCallIds] = useState<Set<string>>(new Set());
     const [expandedBlacklistEventIds, setExpandedBlacklistEventIds] = useState<Set<string>>(new Set());
     const [highlightMessageId, setHighlightMessageId] = useState<string | null>(null);
@@ -4923,7 +4930,44 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         }).filter(part => part.mediaType || part.content.trim());
     };
 
+    const openProtectedImageBatchEditor = (scope: ImageBatchScope | null) => {
+        const plan = scope ? planImageBatchEdit(loadChatMessages(scope.sessionId), scope) : null;
+        if (!plan) return false;
+        setEditingMessageId(null);
+        setEditingContent("");
+        setEditingResponseBatchId(null);
+        setEditingResponseRoundId(null);
+        setEditingResponseContent("");
+        setActiveMessageId(null);
+        setImageBatchEditor({plan,drafts:{}});
+        setImageBatchError("");
+        return true;
+    };
+
+    const saveProtectedImageBatch = async () => {
+        if (!imageBatchEditor || imageBatchEditor.plan.scope.sessionId !== session.id || imageBatchSaving.current) return;
+        const {plan,drafts} = imageBatchEditor;
+        const patches = plan.rows.flatMap(row => row.kind === "text" && Object.hasOwn(drafts,row.id) && drafts[row.id].trim() !== row.content.trim()
+            ? [{ id:row.id, expected:row.content, content:drafts[row.id] }] : []);
+        if (!patches.length) {setImageBatchEditor(null);return;}
+        imageBatchSaving.current = true;
+        setImageBatchBusy(true);
+        setImageBatchError("");
+        try {
+            await saveImageBatchText(plan.scope,patches);
+            syncMessagesFromStorage();
+            setImageBatchEditor(null);
+        } catch (error) {
+            setImageBatchError(error instanceof Error ? error.message : "文字保存失败，图片未改动。");
+        } finally {
+            imageBatchSaving.current = false;
+            setImageBatchBusy(false);
+        }
+    };
+    const closeProtectedImageBatch = () => { if (!imageBatchSaving.current) setImageBatchEditor(null); };
+
     const handleEditResponseStart = (msg: ChatMessage) => {
+        if (openProtectedImageBatchEditor(imageBatchScopeOf(msg, !!session.isGroup))) return;
         if (session.isGroup && msg.responseRoundId && msg.editableResponseText) {
             setEditingMessageId(null);
             setEditingContent("");
@@ -4946,6 +4990,13 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     };
 
     const handleEditResponseSave = () => {
+        const stillEditing = editingResponseRoundId ? {sessionId:session.id,kind:"round" as const,id:editingResponseRoundId}
+            : editingResponseBatchId ? {sessionId:session.id,kind:"batch" as const,id:editingResponseBatchId} : null;
+        if (openProtectedImageBatchEditor(stillEditing)) {
+            setImageBatchError("这段回复已有图片，已切回只编辑文字的模式。请核对后保存。");
+            return;
+        }
+
         if (!editingResponseContent.trim()) {
             setEditingResponseBatchId(null);
             setEditingResponseRoundId(null);
@@ -5506,9 +5557,11 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
     }, [displayMessages]);
 
     const projectedMessages = useMemo<RenderChatMessage[]>(() => {
+        const storedKeys = storedImageBatchKeys(dedupedMessages, !!session.isGroup);
+        const mustKeepStoredMessage = (msg:ChatMessage) => isStoredImageBatchMessage(msg, !!session.isGroup, storedKeys);
         const batches = new Map<string, ChatMessage[]>();
         for (const msg of dedupedMessages) {
-            if (msg.role !== "assistant" || !msg.responseBatchId || !msg.rawResponseText?.trim()) continue;
+            if (msg.role !== "assistant" || !msg.responseBatchId || !msg.rawResponseText?.trim() || mustKeepStoredMessage(msg)) continue;
             const key = `${msg.responseRoundId || ""}\x1f${msg.responseBatchId}\x1f${msg.rawResponseText}`;
             const batch = batches.get(key) || [];
             batch.push(msg);
@@ -5518,7 +5571,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         const projected: RenderChatMessage[] = [];
         const consumedBatchKeys = new Set<string>();
         for (const msg of dedupedMessages) {
-            const batchKey = msg.role === "assistant" && msg.responseBatchId && msg.rawResponseText?.trim()
+            const batchKey = msg.role === "assistant" && msg.responseBatchId && msg.rawResponseText?.trim() && !mustKeepStoredMessage(msg)
                 ? `${msg.responseRoundId || ""}\x1f${msg.responseBatchId}\x1f${msg.rawResponseText}`
                 : "";
             if (!batchKey) {
@@ -5601,7 +5654,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
             }
         }
         return projected;
-    }, [dedupedMessages, normalizeDisplayParts, renderDisplayText]);
+    }, [dedupedMessages, normalizeDisplayParts, renderDisplayText, session.isGroup]);
 
     // Build a map: startMsgId → { startIdx, endIdx, duration }
     // and a set of all message indices that belong to a voice call group
@@ -7297,6 +7350,38 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                                 type="button"
                             >{editingPhotoDescription ? "仅保存文字" : "保存"}</button>
                             {editingPhotoDescription && <button onClick={() => handleEditMessageSave(true)} disabled={!editingContent.trim()} className="ui-btn ui-btn-primary" type="button">开始生图</button>}
+                        </div>
+                    </div>
+                </div>
+            )}
+
+            {imageBatchEditor && imageBatchEditor.plan.scope.sessionId===session.id && (
+                <div className="chat-html-overlay" onClick={closeProtectedImageBatch}>
+                    <div role="dialog" aria-modal="true" aria-label="编辑本次回复" className="g-card w-[min(88vw,420px)] max-h-[78vh] p-4 flex flex-col gap-3"
+                        onClick={event=>event.stopPropagation()} onKeyDown={event=>{if(event.key==="Escape"){event.stopPropagation();closeProtectedImageBatch();}}}>
+                        <header className="flex items-start justify-between gap-3">
+                            <div className="flex flex-col gap-1"><span className="menu-label">编辑本次回复</span>
+                            <span className="menu-desc !mt-0">这里只改文字。要改图片或提示词，请回聊天点开原图。</span></div>
+                            <button type="button" aria-label="关闭" className="ui-bare-btn ts-18" disabled={imageBatchBusy} onClick={closeProtectedImageBatch}>✕</button>
+                        </header>
+                        <div className="min-h-0 overflow-y-auto flex flex-col gap-2">
+                            {imageBatchEditor.plan.rows.map((row,i)=>row.kind==="text"?
+                                <label key={row.id} className="flex flex-col gap-1">
+                                    <span className="menu-desc !mt-0">{row.sender || `文字消息 ${i+1}`}</span>
+                                    <textarea rows={3} aria-label={`编辑文字消息 ${i+1}`} disabled={imageBatchBusy}
+                                        value={imageBatchEditor.drafts[row.id]??row.content}
+                                        onChange={event=>{const value=event.target.value;setImageBatchEditor(prev=>prev?{...prev,drafts:{...prev.drafts,[row.id]:value}}:prev);}}
+                                        className="w-full min-h-[78px] resize-y rounded-2xl border border-[var(--c-border)] bg-[var(--c-input)] px-3 py-2 ts-14 text-[var(--c-text)]"/>
+                                </label> :
+                                <div key={row.id} className="rounded-xl border border-[var(--c-border)] bg-[var(--c-input)] px-3 py-3 ts-12 text-[var(--c-icon)]">
+                                    {row.kind==="image"?"图片 · 保留原位":"其他消息 · 保留原位"}
+                                </div>)}
+                        </div>
+                        {imageBatchError&&<p role="alert" className="ts-12">{imageBatchError}</p>}
+                        <div className="flex justify-end gap-2">
+                            <button type="button" className="ui-btn ui-btn-outline" disabled={imageBatchBusy} onClick={closeProtectedImageBatch}>取消</button>
+                            <button type="button" className="ui-btn ui-btn-primary" disabled={imageBatchBusy||!imageBatchEditor.plan.rows.some(row=>row.kind==="text")}
+                                onClick={()=>void saveProtectedImageBatch()}>{imageBatchBusy?"保存中…":"保存文字"}</button>
                         </div>
                     </div>
                 </div>

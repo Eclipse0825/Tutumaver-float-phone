@@ -20,6 +20,7 @@ const checks=[
   "check-app-back.cjs",
   "check-browser-009.cjs",
   "check-chat-kakao-grouping.cjs",
+  "check-chat-image-batch-edit.cjs",
   "check-chat-presentation.cjs",
   "check-checkphone-worldbook-scope.cjs",
   "check-cross-app-memory.cjs",
