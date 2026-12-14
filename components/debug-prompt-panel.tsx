@@ -4,7 +4,6 @@ import { useState, useEffect, useRef, useSyncExternalStore, useMemo, useCallback
 import { getDebugChatState, getDebugPromptSnapshot, subscribeDebugChatState, subscribeDebugPromptSnapshot, getDebugTokenRounds, getDebugRequestCounts, subscribeDebugTokenRounds, estimateDebugPromptTokens, type DebugPromptSnapshot } from "@/lib/debug-store";
 import { previewPromptRequestSnapshot, ChatEngineError } from "@/lib/chat-engine";
 import { previewGroupPromptRequestSnapshot } from "@/lib/group-chat-engine";
-import { currentOnlineInputIds } from "@/lib/online-input-integrity";
 import { FileText, Tags, X } from "lucide-react";
 import {
     getFloatingDockState,
@@ -411,16 +410,14 @@ export function DebugPromptPanel() {
             } else {
                 const latestMessages = loadChatMessages(activeChatSession.id);
                 if (activeChatSession.isGroup) {
-                    await previewGroupPromptRequestSnapshot(activeChatSession, latestMessages, {
-                        currentOnlineInputIds: currentOnlineInputIds(latestMessages, activeChatSession.id),
-                    });
+                    await previewGroupPromptRequestSnapshot(activeChatSession, latestMessages);
                 } else {
                     await previewPromptRequestSnapshot(
                         activeChatSession,
                         latestMessages,
                         followUpMode
                             ? { followUpAuto: true, appTags: ["chat", "text", "followup"] }
-                            : { appTags: ["chat", "text"], currentOnlineInputIds: currentOnlineInputIds(latestMessages, activeChatSession.id) }
+                            : { appTags: ["chat", "text"] }
                     );
                 }
             }

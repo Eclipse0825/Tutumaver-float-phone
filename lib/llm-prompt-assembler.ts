@@ -1,6 +1,5 @@
 import { pruneSummarizedRaw } from "./memory-raw-retention";
 import { recordOfflineInputRequirement, type OfflineInputRequirement } from "./offline-input-integrity";
-import { recordOnlineInputRequirement, type OnlineInputRequirement } from "./online-input-integrity";
 import { loadMemoryConfig } from "./memory-storage";
 import type { MemoryEntry } from "./memory-types";
 import { activeLivePrompt, isLiveInteractionApp } from "./live-activity";
@@ -50,7 +49,6 @@ export type LLMMessage = {
     name?: string;
     _debugMeta?: {
         offlineInput?: OfflineInputRequirement;
-        onlineInput?: OnlineInputRequirement;
         marker?: string;
         depth?: number;
         order?: number;
@@ -64,8 +62,6 @@ export interface AssemblerInput {
     history: ChatMessage[];
     /** Required request input, outside history switches, truncation and summary coverage. */
     currentInput?: ChatMessage[];
-    /** IDs of the new online user input, never inferred from already assembled history. */
-    protectedOnlineInputIds?: ReadonlySet<string>;
     preset: PresetConfig | null;
     worldBooks: WorldBookConfig[];
     regexes: RegexConfig[];
@@ -159,7 +155,6 @@ export interface AssemblerInput {
 }
 
 type PromptBlock = {
-    currentOnlineInputId?: string;
     currentInput?: boolean;
     currentInputPrefix?: string;
     currentInputTimestamp?: string;
@@ -197,34 +192,6 @@ function pushCurrentOfflineInputBlocks(blocks: PromptBlock[], currentInput: Chat
     });
 }
 
-
-function currentOnlineBlock(
-    ids: ReadonlySet<string> | undefined, message: ChatMessage, text: string, timestamp: string, group = false,
-): Pick<PromptBlock, "currentOnlineInputId" | "currentInputPrefix" | "currentInputTimestamp"> {
-    return ids?.has(message.id) ? {
-        currentOnlineInputId: message.id,
-        currentInputPrefix: group ? getAnnotatedSenderPrefix(text, message) : undefined,
-        currentInputTimestamp: timestamp || undefined,
-    } : {};
-}
-
-function captureCurrentOnlineBlock(
-    rendered: Map<string, { text: string; images: string[] }>, block: PromptBlock, processedText: string,
-): void {
-    if (!block.currentOnlineInputId) return;
-    const withoutFormat = (value: string) => {
-        if (block.currentInputTimestamp && value.startsWith(block.currentInputTimestamp)) {
-            value = value.slice(block.currentInputTimestamp.length).trimStart();
-        }
-        if (block.currentInputPrefix && value.startsWith(block.currentInputPrefix)) value = value.slice(block.currentInputPrefix.length);
-        return value.replace(/^\[当时为面对面交流\]\s*/, "").trim();
-    };
-    const images = [...(block.imageUrl ? [block.imageUrl] : []), ...(block.imageUrls || [])];
-    if (block.role !== "user" || (withoutFormat(block.text) && !withoutFormat(processedText))) {
-        throw new Error("本轮线上消息未能完整组装，未发送请求。请检查输入正则或重新发送。");
-    }
-    rendered.set(block.currentOnlineInputId, { text: processedText, images });
-}
 
 function resolveHistoryPromptRole(msg: ChatMessage): Exclude<LLMMessageRole, "tool"> {
     // appHistoryRole：显示身份与记忆身份分离（自定义APP卡片与现实桥文本消息都在用）
@@ -543,8 +510,6 @@ function pushChronologicalShortTermBlocks(params: {
     timeAware: boolean;
     timestampOptions?: PromptTimestampOptions;
     visionEnabled: boolean;
-    protectedOnlineInputIds?: ReadonlySet<string>;
-    inputOnly?: boolean;
     nativeToolHistory?: boolean;
 }) {
     const {
@@ -560,7 +525,7 @@ function pushChronologicalShortTermBlocks(params: {
 
     const totalItems = items.length;
     const wrapperOpenDepth = totalItems + 1;
-    if (!params.inputOnly) blocks.push({
+    blocks.push({
         text: "<shortTermMemory>",
         role: "system",
         depth: wrapperOpenDepth,
@@ -645,7 +610,6 @@ function pushChronologicalShortTermBlocks(params: {
             order: 999,
             marker: `History [${item.historyIndex}]`,
             fromHistory: true,
-            ...currentOnlineBlock(params.protectedOnlineInputIds, msg, body, showTs ? ts : ""),
             imageUrl,
             imageUrls: msg.mediaData?.snapshotImageUrls,
             liveAudio:msg.mediaData?.liveAudio,
@@ -665,7 +629,7 @@ function pushChronologicalShortTermBlocks(params: {
         }
     });
 
-    if (!params.inputOnly) blocks.push({
+    blocks.push({
         text: "</shortTermMemory>",
         role: "system",
         depth: 1,
@@ -696,7 +660,7 @@ function isWBAtDepthPosition(entry: WorldBookEntry): boolean {
 export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     const hasRawTimeline = Boolean(input.unifiedRecentItems?.length);
     if (hasRawTimeline && input.longTermMemories?.trim() && input.memoryRecallEntries?.length && input.preset && buildProcessingOrder(input.preset).some(p => p.marker && p.identifier === 'memoryLongTerm' && isPromptEnabled(p,input.preset!.prompt_order))) {
-        input = {...input, unifiedRecentItems: pruneSummarizedRaw(input.unifiedRecentItems!, input.history, [{id:input.character.id,entries:input.memoryRecallEntries}], loadMemoryConfig(), input.appId || 'chat', input.protectedOnlineInputIds)};
+        input = {...input, unifiedRecentItems: pruneSummarizedRaw(input.unifiedRecentItems!, input.history, [{id:input.character.id,entries:input.memoryRecallEntries}], loadMemoryConfig(), input.appId || 'chat')};
     }
     const { character, history, preset, worldBooks, regexes, userIdentity: rawUserIdentity, userName = "User",
         longTermMemories, coreMemories, scheduleSummary } = input;
@@ -979,13 +943,12 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
         || (historyMarkerPrompt ? isPromptEnabled(historyMarkerPrompt, preset.prompt_order) : false);
     const useChronologicalShortTerm = hasRawTimeline;
 
-    if (!historyInjectionEnabled || useChronologicalShortTerm) {
-        // 关闭历史时只送本轮用户输入；不打开任何历史/短期记忆块。
-        const items = historyInjectionEnabled ? input.unifiedRecentItems! : history.flatMap((msg, historyIndex): UnifiedRecentItem[] =>
-            input.protectedOnlineInputIds?.has(msg.id) ? [{ kind: "history", timestamp: msg.createdAt, historyIndex }] : []);
-        if (historyInjectionEnabled || items.length) pushChronologicalShortTermBlocks({
+    if (!historyInjectionEnabled) {
+        // 历史注入被关闭：不输出 <shortTermMemory>、近期动态与聊天记录
+    } else if (useChronologicalShortTerm) {
+        pushChronologicalShortTermBlocks({
             blocks,
-            items,
+            items: input.unifiedRecentItems!,
             history,
             resolvedUserName,
             characterName: character.name,
@@ -993,8 +956,6 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
             timestampOptions: promptTimestampOptions,
             visionEnabled: input.enableVision === true,
             nativeToolHistory: input.nativeToolHistory === true,
-            protectedOnlineInputIds: input.protectedOnlineInputIds,
-            inputOnly: !historyInjectionEnabled,
         });
     } else if (preset) {
         // Wrap chat history section in XML tags with per-feature recent blocks
@@ -1125,7 +1086,6 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
                 order: 999,
                 marker: `History [${distFromBottom}]`,
                 fromHistory: true,
-                ...currentOnlineBlock(input.protectedOnlineInputIds, msg, body, showTs ? ts : ""),
                 imageUrl,
                 imageUrls: msg.mediaData?.snapshotImageUrls,
             liveAudio:msg.mediaData?.liveAudio,
@@ -1158,13 +1118,11 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
     // 走预设时只合并相邻的历史消息：预设条目本来就靠 role 交替表达结构，不能合。
     const finalPayload: LLMMessage[] = [];
     const requiredInputTexts: string[] = [], requiredInputImages: string[] = [];
-    const renderedOnlineInput = new Map<string, { text: string; images: string[] }>();
     blocks.forEach(b => {
         const inputCtx: RegexContext = b.fromHistory
             ? { depth: b.currentInput ? 1 : b.depth, activeTags, history: true }
             : { activeTags };
         const processedText = b.role === "tool" ? b.text : applyInputRegex(b.text, regexes, inputCtx);
-        captureCurrentOnlineBlock(renderedOnlineInput, b, processedText);
         if (b.currentInput) {
             let inputBody = b.currentInputTimestamp && processedText.startsWith(b.currentInputTimestamp)
                 ? processedText.slice(b.currentInputTimestamp.length).trimStart() : processedText;
@@ -1261,7 +1219,6 @@ export function assemblePromptPayload(input: AssemblerInput): LLMMessage[] {
             historyIds: historyInjectionEnabled ? (hasRawTimeline ? (input.unifiedRecentItems || []).flatMap(i => i.kind === 'history' && history[i.historyIndex] ? [history[i.historyIndex].id] : []) : history.map(m => m.id)) : [] } };
     if(isLiveInteractionApp(appId,activeTags)){const live=activeLivePrompt(character.id);if(live)finalPayload.push({role:"system",content:live,_debugMeta:{marker:"active_live"}});}
     recordOfflineInputRequirement(finalPayload, requiredInputTexts, requiredInputImages);
-    recordOnlineInputRequirement(finalPayload, input.protectedOnlineInputIds, renderedOnlineInput);
     return finalPayload;
 }
 
@@ -1734,8 +1691,6 @@ export interface GroupAssemblerInput {
     members: GroupMemberData[];
     history: ChatMessage[];
     currentInput?: ChatMessage[];
-    /** IDs of the new online user input, never inferred from already assembled history. */
-    protectedOnlineInputIds?: ReadonlySet<string>;
     preset: PresetConfig | null;
     regexes: RegexConfig[];
     appTags?: string[];
@@ -1782,8 +1737,6 @@ function pushGroupChronologicalShortTermBlocks(params: {
     timeAware: boolean;
     timestampOptions?: PromptTimestampOptions;
     visionEnabled: boolean;
-    protectedOnlineInputIds?: ReadonlySet<string>;
-    inputOnly?: boolean;
     nativeToolHistory: boolean;
 }) {
     const {
@@ -1798,7 +1751,7 @@ function pushGroupChronologicalShortTermBlocks(params: {
 
     const totalItems = items.length;
     const wrapperOpenDepth = totalItems + 1;
-    if (!params.inputOnly) blocks.push({
+    blocks.push({
         text: "<shortTermMemory>",
         role: "system",
         depth: wrapperOpenDepth,
@@ -1874,14 +1827,13 @@ function pushGroupChronologicalShortTermBlocks(params: {
             order: 999,
             marker: `History [${item.historyIndex}]`,
             fromHistory: true,
-            ...currentOnlineBlock(params.protectedOnlineInputIds, msg, body, showTs ? ts : "", true),
             imageUrl,
             imageUrls: msg.mediaData?.snapshotImageUrls,
             liveAudio:msg.mediaData?.liveAudio,
         });
     });
 
-    if (!params.inputOnly) blocks.push({
+    blocks.push({
         text: "</shortTermMemory>",
         role: "system",
         depth: 1,
@@ -1898,7 +1850,7 @@ function pushGroupChronologicalShortTermBlocks(params: {
 export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessage[] {
     const hasRawTimeline = Boolean(input.unifiedRecentItems?.length);
     if (hasRawTimeline && input.preset && buildProcessingOrder(input.preset).some(p => p.marker && p.identifier === 'memoryLongTerm' && isPromptEnabled(p,input.preset!.prompt_order))) {
-        input = {...input, unifiedRecentItems: pruneSummarizedRaw(input.unifiedRecentItems!, input.history, input.members.map(m=>({id:m.character.id,entries:m.longTermMemories?.trim()?m.memoryRecallEntries||[]:[]})), loadMemoryConfig(), 'group_chat', input.protectedOnlineInputIds)};
+        input = {...input, unifiedRecentItems: pruneSummarizedRaw(input.unifiedRecentItems!, input.history, input.members.map(m=>({id:m.character.id,entries:m.longTermMemories?.trim()?m.memoryRecallEntries||[]:[]})), loadMemoryConfig(), 'group_chat')};
     }
     const {
         members, history, preset, regexes, userIdentity: rawUserIdentity,
@@ -2244,19 +2196,17 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
         || (groupHistoryMarkerPrompt ? isPromptEnabled(groupHistoryMarkerPrompt, preset.prompt_order) : false);
 
     // 4. Short-term memory / chat history
-    if (!historyInjectionEnabled || useChronologicalShortTerm) {
-        const items = historyInjectionEnabled ? unifiedRecentItems! : history.flatMap((msg, historyIndex): UnifiedRecentItem[] =>
-            input.protectedOnlineInputIds?.has(msg.id) ? [{ kind: "history", timestamp: msg.createdAt, historyIndex }] : []);
-        if (historyInjectionEnabled || items.length) pushGroupChronologicalShortTermBlocks({
+    if (!historyInjectionEnabled) {
+        // 历史注入被关闭：不输出 <shortTermMemory>、近期动态与聊天记录
+    } else if (useChronologicalShortTerm) {
+        pushGroupChronologicalShortTermBlocks({
             blocks,
-            items,
+            items: unifiedRecentItems!,
             history,
             timeAware,
             timestampOptions: groupPromptTimestampOptions,
             visionEnabled: input.enableVision === true,
             nativeToolHistory: input.nativeToolHistory === true,
-            protectedOnlineInputIds: input.protectedOnlineInputIds,
-            inputOnly: !historyInjectionEnabled,
         });
     } else {
         const rb = recentBlocks ?? [];
@@ -2369,7 +2319,6 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
                 order: 999,
                 marker: `History [${distFromBottom}]`,
                 fromHistory: true,
-                ...currentOnlineBlock(input.protectedOnlineInputIds, msg, body, showTs ? ts : "", true),
                 imageUrl,
                 imageUrls: msg.mediaData?.snapshotImageUrls,
             liveAudio:msg.mediaData?.liveAudio,
@@ -2387,13 +2336,11 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
     // Aggregate into final LLM messages
     const finalPayload: LLMMessage[] = [];
     const requiredInputTexts: string[] = [], requiredInputImages: string[] = [];
-    const renderedOnlineInput = new Map<string, { text: string; images: string[] }>();
     blocks.forEach(b => {
         const inputCtx: RegexContext = b.fromHistory
             ? { depth: b.currentInput ? 1 : b.depth, activeTags, history: true }
             : { activeTags };
         const processedText = b.role === "tool" ? b.text : applyInputRegex(b.text, regexes, inputCtx);
-        captureCurrentOnlineBlock(renderedOnlineInput, b, processedText);
         if (b.currentInput) {
             let inputBody = b.currentInputTimestamp && processedText.startsWith(b.currentInputTimestamp)
                 ? processedText.slice(b.currentInputTimestamp.length).trimStart() : processedText;
@@ -2477,7 +2424,6 @@ export function assembleGroupPromptPayload(input: GroupAssemblerInput): LLMMessa
             historyIds: historyInjectionEnabled ? (hasRawTimeline ? (input.unifiedRecentItems || []).flatMap(i => i.kind === 'history' && history[i.historyIndex] ? [history[i.historyIndex].id] : []) : history.map(m => m.id)) : [] } };
     if(isLiveInteractionApp("group_chat",activeTags)){const live=members.map(m=>{const context=activeLivePrompt(m.character.id);return context?m.character.name+"（只供该成员本人使用）："+context:"";}).filter(Boolean).join("\n");if(live)finalPayload.push({role:"system",content:live+"\n其他群成员不能自动知道他人未公开的现场内容。",_debugMeta:{marker:"active_live"}});}
     recordOfflineInputRequirement(finalPayload, requiredInputTexts, requiredInputImages);
-    recordOnlineInputRequirement(finalPayload, input.protectedOnlineInputIds, renderedOnlineInput);
     return finalPayload;
 }
 
