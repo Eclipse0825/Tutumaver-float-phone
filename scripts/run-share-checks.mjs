@@ -51,6 +51,7 @@ const checks=[
   "check-netflix.cjs",
   "check-offline-empty-retry.cjs",
   "check-offline-current-input.cjs",
+  "check-online-current-input.cjs",
   "check-offline-reply-versions-ui.cjs",
   "check-offline-reply-versions.cjs",
   "check-offline-speech-scenes.cjs",

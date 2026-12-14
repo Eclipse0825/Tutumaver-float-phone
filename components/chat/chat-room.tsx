@@ -95,6 +95,7 @@ import { GiftPickerModal } from "./gift-picker-modal";
 import { ConfirmDialog } from "@/components/ui/modal";
 import { loadBindingConfig, loadPresets, loadRegexes, resolveBinding, resolveUserIdentity, USER_IDENTITIES_UPDATED_EVENT } from "@/lib/settings-storage";
 import { generateGroupChatCompletion, generateGroupOfflineChatCompletion, parseGroupChatResponse, buildEditableGroupRoundText } from "@/lib/group-chat-engine";
+import { currentOnlineInputIds } from "@/lib/online-input-integrity";
 import { loadChatOfflineSceneState, ensureChatOfflineScene, appendChatOfflineTurn, deleteChatOfflineTurn, deleteChatOfflineTurnsFrom, extractThinkingTag, loadChatOfflineTurns, parseOfflineResponse, saveChatOfflineTurns, updateChatOfflineTurn, type ChatOfflineTurn, type ChatOfflineImage } from "@/lib/chat-offline-storage";
 import { applyDisplayRegex, applyEditRegex } from "@/lib/llm-prompt-assembler";
 import { scheduleFollowUp, cancelFollowUp, cancelBackgroundGeneration, isBackgroundReplyGenerating } from "@/lib/follow-up-service";
@@ -363,6 +364,7 @@ type AssistantMessageDraft = Omit<ChatMessage, "id" | "createdAt" | "status"> & 
 
 type ManagedGenerationOptions = {
     history: ChatMessage[];
+    submittedInputIds?: readonly string[];
     errorPrefix?: string;
     onDecline?: () => void | Promise<void>;
     /** 围观群本轮一次性导演指令：不落库、不作为用户消息。 */
@@ -3443,6 +3445,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
 
     const runManagedGeneration = async ({
         history,
+        submittedInputIds,
         errorPrefix = "发送失败",
         onDecline,
         directorInstruction,
@@ -3504,6 +3507,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     },
                     {
                         signal: generationRun.controller.signal,
+                        currentOnlineInputIds: submittedInputIds,
                         appTags: theaterMode ? ["group_chat"] : undefined,
                         directorInstruction,
                     },
@@ -3518,6 +3522,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     {
                         appTags: theaterMode ? ["chat"] : ["chat", "text"],
                         signal: generationRun.controller.signal,
+                        currentOnlineInputIds: submittedInputIds,
                     },
                     {
                         onReasoning: (t) => { capturedReasoning = t; },
@@ -3840,7 +3845,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         return sent;
     };
 
-    async function maybeHoldBusyReply(latestMessages: ChatMessage[]): Promise<boolean> {
+    async function maybeHoldBusyReply(latestMessages: ChatMessage[], submittedInputIds?: readonly string[]): Promise<boolean> {
         if (session.isGroup) return false;
         if (isBackgroundReplyGenerating(session.id)) {
             return true;
@@ -3882,7 +3887,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 status: "sent",
                 createdAt: new Date(now).toISOString(),
             };
-            await runManagedGeneration({ history: [...latestMessages, briefInstruction] });
+            await runManagedGeneration({ history: [...latestMessages, briefInstruction], submittedInputIds });
             return true;
         }
 
@@ -3898,8 +3903,9 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         return false;
     }
 
-    const triggerAIResponse = async () => {
-        if (await maybeHoldBusyReply(loadChatMessages(session.id))) return;
+    const triggerAIResponse = async (eventOnly = false) => {
+        const initialHistory = loadChatMessages(session.id);
+        if (await maybeHoldBusyReply(initialHistory, eventOnly ? undefined : currentOnlineInputIds(initialHistory, session.id))) return;
         if (isGeneratingRef.current) {
             if (activeGenerationRuns.has(session.id)) return;
             // 上一轮被外部取消/顶替后收尾提前返回过，标记已是陈旧状态：复位后继续本次请求
@@ -3920,6 +3926,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
         setStreamPreview(null);
         try {
             const latestMessages = loadChatMessages(session.id);
+            const submittedInputIds = eventOnly ? undefined : currentOnlineInputIds(latestMessages, session.id);
             if (session.isGroup) {
                 const streamedImageReplacementTasks: Promise<unknown>[] = [];
                 let streamedPhotoQueue: Promise<unknown> = Promise.resolve();
@@ -4094,6 +4101,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                     },
                 }, {
                     signal: generationRun.controller.signal,
+                    currentOnlineInputIds: submittedInputIds,
                     appTags: theaterMode ? ["group_chat"] : undefined,
                 });
                 if (!isCurrentGeneration()) return;
@@ -4109,6 +4117,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
 
                 const result = await generateChatCompletion(session, latestMessages, {
                     appTags: theaterMode ? ["chat"] : ["chat", "text"],
+                    currentOnlineInputIds: submittedInputIds,
                     signal: generationRun.controller.signal,
                 }, {
                     onReasoning: (t) => { pendingReasoning = t; },
@@ -4229,7 +4238,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 // 「最后一条是用户消息」的 pendingGenerate 兜底条件，必须单独处理
                 if (pendingReplyRequestRef.current) {
                     pendingReplyRequestRef.current = false;
-                    void triggerAIResponse();
+                    void triggerAIResponse(true);
                 } else {
                     // If user sent more messages while AI was generating, show the generate button again
                     const latestMsgs = loadChatMessages(session.id);
@@ -4287,7 +4296,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
                 pendingReplyRequestRef.current = true;
                 return;
             }
-            void triggerAIResponse();
+            void triggerAIResponse(true);
         };
 
         window.addEventListener(CHAT_REQUEST_REPLY_EVENT, handleCustomAppReplyRequest);
@@ -4787,6 +4796,7 @@ export function ChatRoom({ session, onBack, onDeleted }: ChatRoomProps) {
 
         await runManagedGeneration({
             history: contextMessages,
+            submittedInputIds: currentOnlineInputIds(contextMessages, session.id),
             errorPrefix: "重试失败",
             onDecline: triggerReply,
         });

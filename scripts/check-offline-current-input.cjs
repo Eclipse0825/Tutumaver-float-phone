@@ -16,7 +16,7 @@ const mocks={
  resolvePromptTimeAware:x=>x===true,formatPromptTimestamp:x=>x,getPromptTimestampOptionsForTimeContext:()=>({}),
  isReadingDiscussMessage:()=>false,isSystemInstructionMessage:()=>false,
 };
-const real=new Set(['llm-prompt-assembler','macro-engine','character-time','prompt-sanitizer','state-value-parser','token-counter','llm-provider-adapter','api-helpers','generation-parameters','memory-classification','memory-raw-retention','offline-prompt-builder','short-term-assembler','offline-input-integrity']);
+const real=new Set(['llm-prompt-assembler','macro-engine','character-time','prompt-sanitizer','state-value-parser','token-counter','llm-provider-adapter','api-helpers','generation-parameters','memory-classification','memory-raw-retention','offline-prompt-builder','short-term-assembler','offline-input-integrity','online-input-integrity']);
 const cache={};
 function replaceFunction(source,name,body){const ast=ts.createSourceFile('x.ts',source,ts.ScriptTarget.Latest,true);const node=ast.statements.find(n=>ts.isFunctionDeclaration(n)&&n.name?.text===name);assert(node?.body,name);return source.slice(0,node.body.pos)+' '+body+source.slice(node.body.end);}
 function load(name){name=path.basename(name).replace(/\.ts$/,'');if(cache[name])return cache[name];
@@ -24,7 +24,7 @@ function load(name){name=path.basename(name).replace(/\.ts$/,'');if(cache[name])
  if(name==='short-term-assembler'){
   // Fixture seam only: app storage loaders are replaced, production filtering/budget algorithm stays intact.
   source=replaceFunction(source,'loadNativeTimeline','{ return globalThis.__state.timeline.map(e=>({...e})); }');
-  source=source.replaceAll('const survivingMsgIndices = new Set<number>();','globalThis.__state.trace.push({history:JSON.parse(JSON.stringify(history)),pool:JSON.parse(JSON.stringify(pool)),budget,startIdx,total});\n const survivingMsgIndices = new Set<number>();');
+  source=source.replaceAll('const survivingMsgIndices = new Set<number>();','globalThis.__state.trace.push({history:JSON.parse(JSON.stringify(history)),pool:JSON.parse(JSON.stringify(pool)),survivingPool:JSON.parse(JSON.stringify(survivingPool)),budget});\n const survivingMsgIndices = new Set<number>();');
  }
  const mod={exports:{}};cache[name]=mod.exports;
  const req=specifier=>{const key=path.basename(specifier);if(real.has(key))return load(key);return new Proxy({}, {get:(_,k)=>{if(k==='__esModule')return false;if(k in mocks)return mocks[k];return (...args)=>{throw Error('Unmocked dependency '+specifier+'.'+String(k));};}});};
@@ -35,6 +35,7 @@ function load(name){name=path.basename(name).replace(/\.ts$/,'');if(cache[name])
 const builder=load('offline-prompt-builder'),short=load('short-term-assembler'),assembler=load('llm-prompt-assembler'),provider=load('llm-provider-adapter');
 function extractFunctions(file,names,extra='',context={}){let source=fs.readFileSync(path.join(root,file),'utf8');const ast=ts.createSourceFile(file,source,ts.ScriptTarget.Latest,true);const picked=ast.statements.filter(n=>ts.isFunctionDeclaration(n)&&names.includes(n.name?.text)||ts.isVariableStatement(n)&&names.some(name=>n.getText(ast).includes('const '+name+' '))).map(n=>n.getText(ast));const mod={exports:{}};const code=ts.transpileModule(picked.join('\n')+'\n'+extra,{compilerOptions:{target:ts.ScriptTarget.ES2022,module:ts.ModuleKind.CommonJS}}).outputText;vm.runInNewContext(code,{exports:mod.exports,module:mod,console,...context});return mod.exports;}
 const integrity=load('offline-input-integrity');
+const onlineIntegrity=load('online-input-integrity');
 const guard=extractFunctions('lib/chat-engine.ts',['EMPTY_GENERATE_CONTINUATION_PROMPT','shouldApplyEmptyGenerateGuard','isRealUserHistoryMessage','isToolFlowHistoryMessage','isBlacklistEventHistoryMessage','appendEmptyGenerateGuardMessage']);
 const annotation=extractFunctions('lib/group-chat-engine.ts',['annotateGroupHistory'],'',{loadCharacters:()=>[actor],formatRichMediaForHistory:assembler.formatRichMediaForHistory,stripStateAndInnerForPrompt:load('prompt-sanitizer').stripStateAndInnerForPrompt});
 const session={id:'offline-test-session',contactId:actor.id};
@@ -56,7 +57,7 @@ async function runCase(name,options={}){
  assert(start>=0 && end>start);
  const pipeline=ts.transpileModule('exports.pipeline=async()=>{'+source.slice(start,end)+';return {promptHistory,preparedCurrentInput,unifiedRecentItems,wbActivationContext'+(options.group?'':',recentBlocks')+'};};',{compilerOptions:{module:ts.ModuleKind.CommonJS,target:ts.ScriptTarget.ES2022}}).outputText;
  const imageFns=extractFunctions('lib/chat-engine.ts',['isVisionPromptImageMessage','hasVisionPromptImageData','stripVisionPromptImageData','applyVisionImagePromptLimit'],'',{normalizeVisionImagePromptLimit:x=>x});
- const contextBox={exports:{},...integrity,character:actor,resolvedAppId:'chat',historyForPrompt:history,annotatedHistory:annotated,participantIds:[actor.id],userName:'TestUser',session:currentSession,memConfig:{shortTermTokenBudget:state.budget},options:{excludeOfflineSessionId:session.id},isOfflineMode:true,usesNativeActions:false,promptTimestampOptions:{},groupPromptTimestampOptions:{},prepareShortTermContext:short.prepareShortTermContext,prepareGroupShortTermContext:short.prepareGroupShortTermContext,
+ const contextBox={exports:{},...integrity,character:actor,resolvedAppId:'chat',historyForPrompt:history,annotatedHistory:annotated,participantIds:[actor.id],userName:'TestUser',session:currentSession,memConfig:{shortTermTokenBudget:state.budget},options:{excludeOfflineSessionId:session.id},isOfflineMode:true,protectedOnlineInputIds:undefined,isVisionPromptImageMessage:()=>false,usesNativeActions:false,promptTimestampOptions:{},groupPromptTimestampOptions:{},prepareShortTermContext:short.prepareShortTermContext,prepareGroupShortTermContext:short.prepareGroupShortTermContext,
   applyVisionImagePromptLimit:imageFns.applyVisionImagePromptLimit,resolveVisionImagePromptLimit:()=>options.imageLimit??4,
   config:{enableImageRecognition:state.vision},prepareVisionPromptImageMessage:async msg=>{if(options.missingAsset)msg.mediaUrl=undefined;},ChatEngineError:Error};
  vm.runInNewContext(pipeline,contextBox);
@@ -125,9 +126,9 @@ run('resumed-scene-prompt-budget',{sceneStatus:'active',budget:1000,timeline:[{.
 class CaptureStop extends Error{}
 const wireCaptures=[];let wireLabel='';
 const captureFetch=async(url,init)=>{wireCaptures.push({label:wireLabel,url,body:JSON.parse(init.body)});throw new CaptureStop('CAPTURED_BEFORE_NETWORK');};
-const http=extractFunctions('lib/llm-http.ts',['fetchLlmPayload'],'',{assertOfflineInputIntegrity:integrity.assertOfflineInputIntegrity,fetch:captureFetch,fetchWebApi:captureFetch});
+const http=extractFunctions('lib/llm-http.ts',['fetchLlmPayload'],'',{assertOfflineInputIntegrity:integrity.assertOfflineInputIntegrity,assertOnlineInputIntegrity:onlineIntegrity.assertOnlineInputIntegrity,fetch:captureFetch,fetchWebApi:captureFetch});
 const send=extractFunctions('lib/chat-engine.ts',['sendLLMRequest','sendLLMStreamRequest'],'',{
- ...integrity,console:{log:()=>{}},loadChatSessions:()=>[],loadCharacters:()=>[],
+ ...integrity,...onlineIntegrity,console:{log:()=>{}},loadChatSessions:()=>[],loadCharacters:()=>[],
  applyChatPluginLlmRequest:async(preset,messages)=>({preset,messages}),worldlineContextForApp:()=>'',
  toLlmRequestMessages:provider.toLlmRequestMessages,buildProviderRequest:provider.buildProviderRequest,
  publishDebugPromptSnapshot:()=>({id:'test-snapshot'}),AbortController,setTimeout,clearTimeout,DOMException,
