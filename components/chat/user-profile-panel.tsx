@@ -35,9 +35,9 @@ import { triggerImmediatePost } from "@/lib/moments-engine";
 import type { Character } from "@/lib/character-types";
 import { requestNotificationPermission } from "@/lib/browser-notification";
 import { disableOfflinePush, enableOfflinePush, getOfflinePushState, isShellEnvironment, loadPushQuietHours, savePushQuietHours, sendTestOfflinePush, type OfflinePushState } from "@/lib/push-client";
-import { isPersonalPushCloudActive, setPersonalPushCloudScheduled } from "@/lib/personal-push-cloud";
+import { isPersonalPushCloudActive, connectPersonalPushCloud, setPersonalPushCloudScheduled } from "@/lib/personal-push-cloud";
 import { loadPushCloudScheduled, savePushCloudScheduled } from "@/lib/cloud-deploy-status";
-import { armIdleReconnectBailout, armTimedWakeBailout, cancelBailoutKey, cancelBailoutPrefix } from "@/lib/push-bailout-client";
+import { refreshScheduledBailouts, armIdleReconnectBailout, armTimedWakeBailout, cancelBailoutKey, cancelBailoutPrefix } from "@/lib/push-bailout-client";
 import { loadTimedWakeSchedules, makeTimedWakeId, removeTimedWakeSchedule, saveTimedWakeSchedule, type TimedWakeSchedule } from "@/lib/timed-wake-storage";
 import { IDLE_RECONNECT_MAX_CONSECUTIVE, loadIdleReconnectRules, removeIdleReconnectRule, upsertIdleReconnectRule, type IdleReconnectRule } from "@/lib/idle-reconnect-storage";
 import { addChatContact, createOrGetSession } from "@/lib/chat-storage";
@@ -1217,6 +1217,19 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
     const [pushScheduleBusy, setPushScheduleBusy] = useState(false);
     const [pushScheduleHint, setPushScheduleHint] = useState("");
 
+    useEffect(() => {
+        if (!personalCloudActive) return;
+        let active = true;
+        setPushScheduleBusy(true);
+        void connectPersonalPushCloud(true).then(result => {
+            if (!active) return;
+            setPushCloudScheduled(loadPushCloudScheduled());
+            setPushScheduleHint(result.status === "connected" ? result.note || "" : result.error || "无法核实云端状态");
+        }).catch(() => { if (active) setPushScheduleHint("无法核实云端状态，当前显示上次记录。"); })
+          .finally(() => { if (active) setPushScheduleBusy(false); });
+        return () => { active = false; };
+    }, [personalCloudActive]);
+
     const handleTogglePushCloudSchedule = async (enabled: boolean) => {
         if (pushScheduleBusy) return;
         setPushScheduleBusy(true);
@@ -1225,7 +1238,8 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
             await setPersonalPushCloudScheduled(enabled);
             savePushCloudScheduled(enabled);
             setPushCloudScheduled(enabled);
-            setPushScheduleHint(enabled ? "云端任务已开启。" : "云端任务已停用，零配额消耗；重新打开即可恢复。");
+            if (enabled) void refreshScheduledBailouts().catch(() => setPushScheduleHint("已开启，部分本地预约同步失败。"));
+            setPushScheduleHint(enabled ? "云端离线消息已开启。" : "已关闭并取消待执行预约。已开始的请求可能继续完成。");
         } catch (error) {
             setPushScheduleHint(error instanceof Error ? error.message : String(error));
         } finally {
@@ -1331,8 +1345,8 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
         const armResult = await armIdleReconnectBailout(rule);
         setTmBusy(false);
         setTmHint(armResult.ok
-            ? `已创建：每次在 ${amount}～${tmIdleMax}${UNIT_LABEL[tmIdleUnit]}内随机等待，再决定是否联系；服务端离线推送已预约。`
-            : `已创建本地规则，但离线推送未预约成功：${armResult.reason}`);
+            ? `已创建：每次在 ${amount}～${tmIdleMax}${UNIT_LABEL[tmIdleUnit]}内随机等待，再决定是否联系；云端离线消息已预约。`
+            : `已创建本地规则，但云端消息未预约成功：${armResult.reason}`);
         refreshTimedSchedules();
     };
 
@@ -1369,8 +1383,8 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
         const armResult = await armTimedWakeBailout(schedule);
         setTmBusy(false);
         setTmHint(armResult.ok
-            ? `已创建：${amount}${UNIT_LABEL[tmUnit]}后 TA 会主动来找你；服务端离线推送已预约。`
-            : `已创建本地定时，但离线推送未预约成功：${armResult.reason}`);
+            ? `已创建：${amount}${UNIT_LABEL[tmUnit]}后 TA 会主动来找你；云端离线消息已预约。`
+            : `已创建本地定时，但云端消息未预约成功：${armResult.reason}`);
         refreshTimedSchedules();
     };
 
@@ -1424,8 +1438,8 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                                 {personalCloudActive && (
                                     <div className="flex items-center gap-3">
                                         <div className="flex-1 flex flex-col">
-                                            <span className="menu-label">云端任务</span>
-                                            <span className="menu-desc !mt-0">开着才会派发离线预约；关掉零配额消耗</span>
+                                            <span className="menu-label">云端离线消息</span>
+                                            <span className="menu-desc !mt-0">开启后，云端会按预约调用你的模型并消耗额度。下次打开自动收取，无需开启系统通知。</span>
                                         </div>
                                         {pushScheduleBusy
                                             ? <Loader2 size={18} className="animate-spin shrink-0" />
@@ -1447,8 +1461,8 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                             <div className="menu-item">
                                 <ProfileSettingsIcon icon={Satellite} color={BINDING_ACCENTS.api} />
                                 <div className="menu-label-group">
-                                    <span className="menu-label">离线推送</span>
-                                    <span className="menu-desc">关掉后台后仍由系统推送通知（本设备）</span>
+                                    <span className="menu-label">本设备通知</span>
+                                    <span className="menu-desc">仅控制系统提醒，不影响云端生成与收取</span>
                                 </div>
                                 <div className="menu-right flex items-center gap-2">
                                     {(offlinePushState === "on" || isShellApp) && (
@@ -1498,7 +1512,7 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                         <p className="menu-group-desc mx-2">
                             {offlinePushHint || (isShellApp
                                 ? "App 版自带推送通道，已自动接管离线推送；保持系统通知权限开启即可，可点「测试」验证。"
-                                : offlinePushState === "unsupported" ? "当前环境不支持。iOS 请先添加到主屏幕，从主屏幕打开后再开启。" : "")}
+                                : offlinePushState === "unsupported" ? "本设备不支持系统推送，仍可回到小手机收取离线消息。iOS 可尝试从主屏幕打开。" : "")}
                         </p>
                     </>
                 )}
@@ -1599,7 +1613,7 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                 <p className="menu-group-desc mx-2">
                     {tmHint || (tmMode === "idle"
                         ? `你长时间不发消息时 TA 会主动来找你；不回复最多连发 ${IDLE_RECONNECT_MAX_CONSECUTIVE} 次，回复后重新开始计。每个角色一条规则。`
-                        : "每个角色同时仅保留一条，新建会替换旧的。关掉后台由服务端接管生成并推送（需开启离线推送）。")}
+                        : "每个角色同时仅保留一条，新建会替换旧的。开启云端离线消息后，离开应用也能生成。")}
                 </p>
 
                 {(timedSchedules.length > 0 || idleRules.length > 0) && (
