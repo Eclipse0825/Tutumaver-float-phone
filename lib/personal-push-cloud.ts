@@ -72,6 +72,7 @@ export function isPersonalPushCloudActive(): boolean {
 
 export function disablePersonalPushCloud(): void {
   if (typeof window === "undefined") return;
+  void import("./cloud-reminder").then(m => m.stopCloudReminder()).catch(() => undefined);
   kvRemove(PERSONAL_PUSH_STATE_KEY);
 }
 

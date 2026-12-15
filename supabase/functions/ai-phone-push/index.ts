@@ -352,9 +352,30 @@ Deno.serve(async (request: Request) => {
     return created[0];
   };
 
+  // Android only learns whether a new item exists. This token cannot read or acknowledge messages.
+  const inboxToken = () => keyFingerprint("android-inbox-v1:" + supabaseUrl + ":" + serviceKey);
+  if (action === "android-inbox") {
+    if (request.method !== "GET" || request.headers.get("x-inbox-token") !== await inboxToken()) {
+      return json({ ok: false }, 401);
+    }
+    try {
+      const rows = await readJson<{ id: string }[]>(await rest(
+        `push_outbox?user_id=eq.${OWNER_ID}&consumed_at=is.null&meta->>pushGenerated=eq.true`
+        + "&select=id&order=created_at.desc,id.desc&limit=1",
+      ));
+      return json({ latest: rows[0]?.id || "" });
+    } catch {
+      return json({ ok: false }, 503);
+    }
+  }
+
   const suppliedKey = request.headers.get("x-ai-phone-service-key") || "";
   if (suppliedKey !== serviceKey && !await hasProjectAdminAccess(supabaseUrl, suppliedKey)) {
     return json({ ok: false, error: "个人云 service_role 密钥无效，或不属于当前 Supabase 项目。" }, 401);
+  }
+
+  if (action === "android-register" && request.method === "POST") {
+    return json({ ok: true, token: await inboxToken() });
   }
 
   // 向本项目 owner 的全部订阅推送「运行快捷指令」通知，点开即 run 入口。

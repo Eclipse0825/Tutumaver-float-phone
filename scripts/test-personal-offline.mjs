@@ -37,7 +37,7 @@ for (const mode of ["none", "broken", "disabled", "stop", "cap", "web"]) {
       return json({ candidates: [{ content: { parts: [{ text: "收到啦" }] } }] });
     }
     if (table === "push_outbox") {
-      if (url.includes("pushGenerated")) return json(mode === "cap" ? Array(50).fill({}) : []);
+      if (url.includes("pushGenerated") && url.includes("created_at=gte.")) return json(mode === "cap" ? Array(50).fill({}) : []);
       if (init.method === "POST") outbox.push(body[0]);
       if (init.method === "PATCH") Object.assign(outbox[0], body);
       return json(outbox.filter(x => !x.consumed_at));
@@ -78,11 +78,24 @@ for (const mode of ["none", "broken", "disabled", "stop", "cap", "web"]) {
   assert.equal(lookups, 1);
   config.offline_enabled = false;
   const read = async () => (await (await gateway(request("outbox"))).json()).entries;
+  const register = await gateway(request("android-register", {}));
+  const { token } = await register.json();
+  assert.match(token, /^[A-Za-z0-9_-]{43}$/);
+  const probe = () => gateway(new Request("https://cloud.invalid/?action=android-inbox", {
+    headers: { "x-inbox-token": token },
+  }));
+  assert.equal((await gateway(request("android-inbox"))).status, 401);
+  const wrongToken = new Request("https://cloud.invalid/?action=android-inbox", {
+    headers: { "x-inbox-token": "invalid" },
+  });
+  assert.equal((await gateway(wrongToken)).status, 401);
+  assert.deepEqual(await (await probe()).json(), { latest: outbox[0].id });
   const entries = await read();
   assert.equal(entries.length, 1);
   assert.equal(entries[0].raw_text, "收到啦");
   assert.equal(entries[0].session_id, "s");
   assert.equal((await gateway(request("outbox", { ids: [entries[0].id] }))).status, 200);
   assert.deepEqual(await read(), []);
+  assert.deepEqual(await (await probe()).json(), { latest: "" });
 }
 console.log("Offline message checks passed");

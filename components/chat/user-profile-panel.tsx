@@ -1,4 +1,6 @@
 "use client";
+import { readCloudReminder, startCloudReminder, stopCloudReminder, supportsCloudReminder } from "@/lib/cloud-reminder";
+import { loadPersonalPushCloudState } from "@/lib/personal-push-cloud";
 import {isAndroidApp,nativeNotificationGranted,refreshNativeNotificationPermission} from "@/lib/android-notifications";
 import {RoutineSettings} from "./routine-settings";
 import { useChatUserAvatar } from "./use-chat-user-avatar";
@@ -139,7 +141,7 @@ function ProfileSettingsSliderItem({
 }
 
 function readBrowserNotificationPermissionHint(): string {
-    if(isAndroidApp())return "安卓系统通知："+(nativeNotificationGranted()?"已允许":"未允许")+"；进程结束后的远程提醒仍需推送服务。";
+    if(isAndroidApp())return "安卓系统通知："+(nativeNotificationGranted()?"已允许":"未允许")+"；云端消息提醒请在「离线推送与定时消息」中单独设置。";
     if (typeof window === "undefined") return "当前浏览器权限：未知（服务端渲染）";
     if (!("Notification" in window)) return "当前浏览器权限：不支持 Notification API";
     const permission = Notification.permission;
@@ -1209,6 +1211,7 @@ function InlineMomentsSettings({ onBack }: { onBack: () => void }) {
    ══════════════════════════════════════════ */
 function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
     const [offlinePushState, setOfflinePushState] = useState<OfflinePushState>("unsupported");
+    const [android, setAndroid] = useState(false);
     const [isShellApp, setIsShellApp] = useState(false);
     const [offlinePushBusy, setOfflinePushBusy] = useState(false);
     const [offlinePushHint, setOfflinePushHint] = useState<string | null>(null);
@@ -1270,7 +1273,20 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
     useEffect(() => {
         setIsShellApp(isShellEnvironment());
         setPersonalCloudActive(isPersonalPushCloudActive());
-        void getOfflinePushState().then(setOfflinePushState);
+        if (isAndroidApp()) {
+            setAndroid(true);
+            if (!supportsCloudReminder()) {
+                setOfflinePushHint("请安装新版 APK 后开启后台检查。");
+                refreshTimedSchedules();
+                return;
+            }
+            void readCloudReminder(loadPersonalPushCloudState()?.url || "").then(status => {
+                setOfflinePushState(status.enabled ? "on" : "off");
+                if (status.enabled && !status.allowed) setOfflinePushHint("系统已禁用通知，请在安卓设置中允许离线消息通知。");
+            }).catch(() => setOfflinePushHint("读取后台检查状态失败，请重试。"));
+        } else {
+            void getOfflinePushState().then(setOfflinePushState);
+        }
         refreshTimedSchedules();
     }, []);
 
@@ -1278,6 +1294,19 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
         if (offlinePushBusy) return;
         setOfflinePushBusy(true);
         setOfflinePushHint(enabled ? "正在开启..." : null);
+        if (isAndroidApp()) {
+            try {
+                if (enabled) await startCloudReminder();
+                else await stopCloudReminder();
+                setOfflinePushState(enabled ? "on" : "off");
+                setOfflinePushHint(enabled ? "已开启。系统可能延迟提醒。" : "已关闭后台检查，不影响打开应用时收取消息。");
+            } catch (error) {
+                setOfflinePushHint(error instanceof Error ? error.message : "设置后台检查失败");
+            } finally {
+                setOfflinePushBusy(false);
+            }
+            return;
+        }
         try {
             if (enabled) {
                 const result = await enableOfflinePush();
@@ -1461,16 +1490,16 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                             <div className="menu-item">
                                 <ProfileSettingsIcon icon={Satellite} color={BINDING_ACCENTS.api} />
                                 <div className="menu-label-group">
-                                    <span className="menu-label">本设备通知</span>
-                                    <span className="menu-desc">仅控制系统提醒，不影响云端生成与收取</span>
+                                    <span className="menu-label">{android ? "后台检查离线消息" : "本设备通知"}</span>
+                                    <span className="menu-desc">{android ? "定期检查个人 Supabase，有新消息时通知。会增加耗电和流量，提醒可能延迟。" : "仅控制系统提醒，不影响云端生成与收取"}</span>
                                 </div>
                                 <div className="menu-right flex items-center gap-2">
-                                    {(offlinePushState === "on" || isShellApp) && (
+                                    {!android && (offlinePushState === "on" || isShellApp) && (
                                         <button className="ui-btn ui-btn-outline py-1 px-2 ts-11" style={{ whiteSpace: "nowrap" }} onClick={() => void handleOfflinePushTest()} disabled={offlinePushBusy}>测试</button>
                                     )}
                                     <Toggle
                                         checked={offlinePushState === "on" || isShellApp}
-                                        disabled={offlinePushBusy || isShellApp || offlinePushState === "unsupported"}
+                                        disabled={offlinePushBusy || isShellApp || offlinePushState === "unsupported" || (android && !personalCloudActive && offlinePushState !== "on")}
                                         onChange={enabled => void handleOfflinePushToggle(enabled)}
                                     />
                                 </div>
@@ -1510,7 +1539,7 @@ function OfflinePushSettingsPage({ onBack }: { onBack: () => void }) {
                             )}
                         </div>
                         <p className="menu-group-desc mx-2">
-                            {offlinePushHint || (isShellApp
+                            {offlinePushHint || (android ? (!personalCloudActive ? "连接个人 Supabase 后可开启。" : "") : isShellApp
                                 ? "App 版自带推送通道，已自动接管离线推送；保持系统通知权限开启即可，可点「测试」验证。"
                                 : offlinePushState === "unsupported" ? "本设备不支持系统推送，仍可回到小手机收取离线消息。iOS 可尝试从主屏幕打开。" : "")}
                         </p>
